@@ -1,0 +1,13 @@
+{
+  "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/intent.json",
+  "inputSchema": {
+    "$ref": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/application/settings.json",
+    "type": "object",
+    "properties": {
+      "request": {
+        "type": "string",
+        "description": "What the merchant wants to look up or set up in the app, in their words."
+      }
+    }
+  }
+}

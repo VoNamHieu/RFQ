@@ -1,5 +1,5 @@
 .qs-b2b { display: grid; gap: 0.8rem; margin: 1.2rem 0; }
-.qs-b2b[hidden], .qs-b2b-cart[hidden] { display: none; }
+.qs-b2b[hidden], .qs-b2b-cart[hidden], .qs-b2b-top[hidden] { display: none; }
 .qs-b2b__price { display: flex; align-items: baseline; gap: 0.8rem; flex-wrap: wrap; font-size: 1.25em; }
 .qs-b2b__now { font-weight: 700; color: #1b3a8a; }
 .qs-b2b__was { opacity: 0.6; font-weight: 400; }
@@ -24,6 +24,16 @@
 .qs-b2b-cart__notice { margin: 0; padding: 0.8rem 1rem 0.8rem 2.2rem; border-radius: 0.8rem; }
 .qs-b2b-cart__notice--warn { background: #fdf2dc; color: #9a6a00; }
 .qs-b2b-cart__notice--review { background: #eef2fd; color: #1b3a8a; }
+/* The top of the cart: what's left of a weekly or monthly maximum, as one badge. */
+.qs-b2b-top { margin-bottom: 1.2rem; text-align: left; }
+.qs-b2b-quota { display: grid; gap: 0.5rem; padding: 0.8rem 1rem; border-radius: 0.8rem; background: #eef2fd; color: #1b3a8a; font-size: 0.85em; line-height: 1.4; }
+.qs-b2b-quota p { display: flex; justify-content: space-between; gap: 0.4rem 1rem; flex-wrap: wrap; margin: 0; }
+.qs-b2b-quota b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.qs-b2b-quota u { display: block; height: 0.6rem; border-radius: 99px; background: rgb(27 58 138 / 0.15); overflow: hidden; }
+.qs-b2b-quota u i { display: block; height: 100%; border-radius: inherit; background: #1b3a8a; }
+.qs-b2b-quota.is-over { background: #fdf2dc; color: #9a6a00; }
+.qs-b2b-quota.is-over u { background: rgb(154 106 0 / 0.18); }
+.qs-b2b-quota.is-over u i { background: #9a6a00; }
 /* Order request dialog: Check out over a maximum the seller reviews. */
 .qs-b2b-modal { width: min(52rem, calc(100vw - 3.2rem)); max-height: calc(100vh - 3.2rem); padding: 0; border: 0; border-radius: 1.2rem; color: inherit; background: #fff; font: inherit; box-shadow: 0 2rem 6rem rgb(0 0 0 / 0.25); }
 .qs-b2b-modal::backdrop { background: rgb(0 0 0 / 0.45); }

@@ -1,0 +1,21 @@
+# Sidekick → the app's agent tools. Sidekick opens the app (the intent below), then
+# calls the tools in tools.json, which the app page registers while it is open
+# (rfq-x-b2b-ui: src/b2b/agent/useSidekick.js). tools.json is generated there:
+#   node scripts/sidekick-tools.mjs
+[[extensions]]
+name = "B2B pricing, limits and contracts"
+description = "Look up and set up B2B pricing, order limits, contracts and companies in Wholesale B2B Solution"
+handle = "sidekick-agent"
+uid = "4f5da19a-7026-9bcd-ed6b-7233e1956f5db773d2e9"
+type = "admin_link"
+
+[[extensions.targeting]]
+target = "admin.app.intent.link"
+url = "/"
+tools = "./tools.json"
+instructions = "./instructions.md"
+
+[[extensions.targeting.intents]]
+type = "application/settings"
+action = "edit"
+schema = "./settings-schema.json"

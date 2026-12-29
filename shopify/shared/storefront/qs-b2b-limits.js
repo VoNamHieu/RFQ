@@ -8,7 +8,7 @@
 // blocks), Check out opens a dialog to reduce the order or send it as an order
 // request: a draft order the seller reviews, made by the app's backend through the
 // app proxy /apps/qs-b2b (backend/api/proxy/order-request.js).
-import { fmt as money, priced, problems } from '../../backend/lib/limits.js';
+import { fmt as money, priced, problems, tierOf } from '../../backend/lib/limits.js';
 
 (() => {
   const D = document;
@@ -100,15 +100,15 @@ import { fmt as money, priced, problems } from '../../backend/lib/limits.js';
     const sub = lines.reduce((s, l) => s + l.price * l.qty, 0);
     const units = lines.reduce((n, l) => n + l.qty, 0);
     const b2b = loc.prices[vid];
-    const name = b2b ? loc.pricings[b2b[1]] : loc.tiers[vid]?.name;
+    const t = tierOf(loc, vid);
+    const name = b2b ? loc.pricings[b2b[1]] : t?.name;
     let html = '';
     if (mine.price !== list) {
       html += `<div class="qs-b2b__price"><span class="qs-b2b__now">${m(mine.price)}</span><s class="qs-b2b__was">${m(list)}</s></div>`;
       if (name) html += `<p class="qs-b2b__note">Your ${esc(name)} price</p>`;
     }
-    const t = loc.tiers[vid];
     if (t) {
-      const n = lines.filter((x) => (t.basis === 'per_variant' ? x.vid === vid : t.basis === 'per_product' ? x.pid === String(cfg.product) : loc.tiers[x.vid]?.name === t.name)).reduce((s, x) => s + x.qty, 0);
+      const n = lines.filter((x) => (t.basis === 'per_variant' ? x.vid === vid : t.basis === 'per_product' ? x.pid === String(cfg.product) : tierOf(loc, x.vid)?.name === t.name)).reduce((s, x) => s + x.qty, 0);
       html += `<table class="qs-b2b__tiers"><caption>Quantity pricing</caption><tbody>${t.ranges
         .map(([a, b, p]) => `<tr${n >= a && (b == null || n <= b) ? ' class="is-current"' : ''}><td>${b == null ? `${a}+` : a === b ? a : `${a}–${b}`}</td><td>${m(p)}</td></tr>`)
         .join('')}</tbody></table>`;
@@ -126,29 +126,58 @@ import { fmt as money, priced, problems } from '../../backend/lib/limits.js';
   if (D.querySelector('[data-qs-b2b-product]')) views.push(() => D.querySelectorAll('[data-qs-b2b-product]').forEach(renderProduct));
 
   // Cart (app embed): the order's limits above every Check out button, on the cart
-  // page and in the cart drawer.
+  // page and in the cart drawer; at the top of the cart (above its products), what's
+  // left of a weekly or monthly maximum this period with the cart in.
   const cartCfgEl = D.querySelector('script[data-qs-b2b-cart]');
   const cartCfg = cartCfgEl && read(cartCfgEl);
   if (cartCfg?.loc) {
     const { loc } = cartCfg;
     const m = fmt(cartCfg.currency);
     let html = '';
+    let top = '';
     // The cart as last checked: what blocks it, what the seller reviews.
     let now = { lines: [], block: [], review: [] };
-    const place = () => {
-      D.querySelectorAll('[name="checkout"]').forEach((btn) => {
-        let box = btn.parentElement.querySelector(':scope > .qs-b2b-cart');
+    // What the location ordered so far this week and month (a weekly or monthly maximum
+    // counts the cart on top of it) and the maximum in force with it
+    // (backend/api/proxy/quota.js).
+    let quota = null;
+    let spent = {};
+    if (Object.keys(loc.order).some((k) => k.includes('@')))
+      fetch(`${base}apps/qs-b2b/quota?locationId=${cartCfg.location}`, { headers: { Accept: 'application/json' } })
+        .then((r) => r.json())
+        .then((d) => {
+          quota = d.quota;
+          spent = d.spent || {};
+          refresh();
+        })
+        .catch(() => {});
+    // A box before each `sel` (one per cart), written when what it shows changed.
+    const put = (sel, cls, h) =>
+      D.querySelectorAll(sel).forEach((at) => {
+        let box = at.parentElement.querySelector(`:scope > .${cls}`);
         if (!box) {
           box = D.createElement('div');
-          box.className = 'qs-b2b-cart';
-          btn.before(box);
+          box.className = cls;
+          at.before(box);
         }
         // Compared with what was written, not innerHTML (which the browser re-serializes):
         // rewriting it would trigger the observer again.
-        if (box.dataset.qs !== html || (html && !box.firstElementChild)) {
-          box.innerHTML = html;
-          box.dataset.qs = html;
-          box.hidden = !html;
+        if (box.dataset.qs !== h || (h && !box.firstElementChild)) {
+          box.innerHTML = h;
+          box.dataset.qs = h;
+          box.hidden = !h;
+        }
+      });
+    const place = () => {
+      put('[name="checkout"]', 'qs-b2b-cart', html);
+      put('form.cart-form', 'qs-b2b-top', top);
+      // Anything that blocks turns Check out off, as the prototype's cart; turned back on
+      // only where this turned it off (the theme's own disabling stays).
+      const off = !!now.block.length;
+      D.querySelectorAll('[name="checkout"]').forEach((btn) => {
+        if (off ? btn.dataset.qsOff !== '1' : btn.dataset.qsOff === '1') {
+          btn.dataset.qsOff = off ? '1' : '';
+          btn.disabled = off;
         }
       });
     };
@@ -156,16 +185,26 @@ import { fmt as money, priced, problems } from '../../backend/lib/limits.js';
       const lines = priced(loc, fromCart(cart));
       now = { lines, block: [], review: [] };
       if (!lines.length) {
-        html = '';
+        html = top = '';
       } else {
         const sub = lines.reduce((s, l) => s + l.price * l.qty, 0);
-        const all = problems(loc, lines, m);
+        const all = problems(loc, lines, m, spent);
         const block = all.filter((p) => !p.review);
         const review = all.filter((p) => p.review);
         now = { lines, block, review };
         html = `<p class="qs-b2b-cart__head"><span>${esc(loc.company)} · ${esc(loc.location)}</span><span>Company price subtotal <strong>${m(sub)}</strong></span></p>${
           block.length ? `<ul class="qs-b2b-cart__notice qs-b2b-cart__notice--warn" role="alert">${block.map((p) => `<li>${esc(p.text)}</li>`).join('')}</ul>` : ''
         }${review.length ? `<ul class="qs-b2b-cart__notice qs-b2b-cart__notice--review" role="status">${review.map((p) => `<li>${esc(p.text)}</li>`).join('')}</ul>` : ''}`;
+        // A progress bar: what was ordered in the period plus this cart, against the
+        // maximum (over it too); not when the limit turned its counting badge off.
+        const q = loc.periodBadge !== false && quota;
+        const total = q && q.spent + sub;
+        const over = q && total > q.cap;
+        top = q
+          ? `<div class="qs-b2b-quota${over && !q.review ? ' is-over' : ''}"><p><span>This ${q.period}${q.review ? ' · before review' : ''}</span><b>${m(total)} of ${m.whole(q.cap)}</b></p><u><i style="width:${Math.min(100, (total / q.cap) * 100)}%"></i></u><p><span>${
+              q.spent ? `${m(q.spent)} ordered + ` : ''
+            }${m(sub)} this cart</span><span>${over ? (q.review ? 'Needs review' : 'Limit reached') : `${m(q.cap - total)} left`}</span></p></div>`
+          : '';
       }
       place();
     });
@@ -186,14 +225,15 @@ import { fmt as money, priced, problems } from '../../backend/lib/limits.js';
       });
       loading.then(() => window.qsB2BRequest({ review: now.review, lines: now.lines, locationId: cartCfg.location, base })).catch(() => {});
     };
-    // Before the theme's own handler (capture), so the cart doesn't go to checkout.
+    // Before the theme's own handler (capture), so the cart doesn't go to checkout: not
+    // at all while something blocks; over a maximum the seller reviews, the dialog.
     D.addEventListener(
       'click',
       (e) => {
-        if (!e.target.closest?.('[name="checkout"], a[href$="/checkout"]') || !now.review.length || now.block.length) return;
+        if (!e.target.closest?.('[name="checkout"], a[href$="/checkout"]') || !(now.review.length || now.block.length)) return;
         e.preventDefault();
         e.stopImmediatePropagation();
-        ask();
+        if (!now.block.length) ask();
       },
       true,
     );

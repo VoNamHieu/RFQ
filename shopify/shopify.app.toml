@@ -18,7 +18,7 @@ embedded_app_direct_api_access = true
 
 [access_scopes]
 # Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
-scopes = "write_products,write_orders,write_customers,write_companies,write_draft_orders,write_online_store_navigation,read_content,customer_read_customers,customer_read_orders"
+scopes = "write_products,write_orders,write_customers,write_companies,write_draft_orders,write_online_store_navigation,read_content,customer_read_customers,customer_read_orders,write_app_proxy"
 
 # Storefront → backend: /apps/qs-b2b/order-request turns a cart over a maximum the
 # seller reviews into a draft order (backend/api/proxy/order-request.js).
@@ -26,6 +26,12 @@ scopes = "write_products,write_orders,write_customers,write_companies,write_draf
 url = "https://qs-b2b-api.vercel.app/api/proxy"
 subpath = "qs-b2b"
 prefix = "apps"
+
+# Servers the app's code loads from or sends requests to on the online store. The
+# storefront extension only calls the store itself (cart.js, the /apps/qs-b2b proxy)
+# and its own assets on Shopify's CDN, so there are none.
+[network_access]
+allowed_sources = []
 
 [auth]
 redirect_urls = [ "https://shopify.dev/apps/default-app-home/api/auth" ]
@@ -56,4 +62,4 @@ type = "metaobject_reference<$app:faq>"
   admin = "merchant_read_write"
 
 [sidekick]
-extensions_summary = "Read FAQ entries stored in the app"
+extensions_summary = "Read FAQ entries stored in the app. Look up and set up B2B pricing, order limits, contracts and companies."

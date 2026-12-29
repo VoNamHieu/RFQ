@@ -1,0 +1,466 @@
+[
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "find_companies",
+    "description": "List the companies in the app (optionally filtered), with their locations, pricing status and contracts. The query also matches a contact’s (buyer’s) name or email.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Part of a company or location name, or a contact’s name or email."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "find_shopify_companies",
+    "description": "Find companies in the store’s Shopify that are not in the app yet, or have locations not in the app yet, with those locations and the company’s contacts (buyers). include_added also lists the ones fully in the app.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Part of a company or location name, or a contact’s name or email."
+        },
+        "include_added": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "get_company",
+    "description": "One company: its locations, which pricing each location gets (the company's list or its own), its contracts and the order limits in force at each location.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "company_id": {
+          "type": "string",
+          "description": "Company id from find_companies."
+        }
+      },
+      "required": [
+        "company_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "find_pricing",
+    "description": "List pricing. With company_id (and optionally location_id): the pricing that applies there, in the order it is resolved, with where each comes from (contract, company or location list). Without: the pricing library, optionally filtered by name or kind.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Part of a pricing name."
+        },
+        "company_id": {
+          "type": "string"
+        },
+        "location_id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "base",
+            "quantity"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "get_pricing",
+    "description": "One pricing in full: adjustment, conditional rules, fixed variant prices, quantity breaks, products it covers, dates, status, and who has it (companies, locations, contracts).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "pricing_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pricing_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "find_products",
+    "description": "Find products by title, SKU, vendor, type or tag, with their variants (variant ids) and Shopify prices.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "explain_price",
+    "description": "Explain the price a location of a company pays for a product (each variant): the price, which pricing and which part of it decided it, and why every other pricing there did not (inactive, out of dates, not covering the product, lower in order). Also says if the location cannot buy the product (catalog).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "company_id": {
+          "type": "string"
+        },
+        "location_id": {
+          "type": "string",
+          "description": "Omit for a company without locations; otherwise required to be exact."
+        },
+        "product": {
+          "type": "string",
+          "description": "SKU, variant id, or part of the product title."
+        }
+      },
+      "required": [
+        "company_id",
+        "product"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "find_order_limits",
+    "description": "List order limits. With company_id and location_id: the limits that reach that location, which one wins for each setting and which are replaced. Otherwise: all limits (optionally by name or company).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "company_id": {
+          "type": "string"
+        },
+        "location_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "check_cart",
+    "description": "Check a cart for a location against the order limits in force there (as the storefront cart and checkout do): what blocks checkout, what goes for review, and which limit causes it. Uses the buyer's prices and what the location already ordered this week and month.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "company_id": {
+          "type": "string"
+        },
+        "location_id": {
+          "type": "string"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "product": {
+                "type": "string",
+                "description": "SKU, variant id or title."
+              },
+              "quantity": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "product",
+              "quantity"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "company_id",
+        "location_id",
+        "lines"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "find_contracts",
+    "description": "List contracts, optionally for one company or with one status, with their dates, locations and terms.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "company_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Draft",
+            "Proposed",
+            "Scheduled",
+            "Active",
+            "Expired",
+            "Ended",
+            "Cancelled",
+            "Declined"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "get_contract",
+    "description": "One contract in full: status, dates, locations, buyer approval, its pricing and limits, versions, and anything waiting on its buyers or the merchant.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "contract_id": {
+          "type": "string",
+          "description": "Contract id (not its CT number)."
+        }
+      },
+      "required": [
+        "contract_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "find_order_requests",
+    "description": "List order requests waiting for review (orders an order maximum sent to the merchant), with why each waits.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "company_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "find_registrations",
+    "description": "List B2B registrations (submissions of the storefront registration form), with whether each matches a contact or company already in the app, and the form's state.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "approved",
+            "declined"
+          ]
+        },
+        "query": {
+          "type": "string",
+          "description": "Part of the company, buyer name or email."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "apply_add_companies",
+    "description": "Does it at once, changing the app’s data: bringing companies that exist in Shopify into the app (the app's Add company): each with its locations not in the app yet and the contacts at them. A company already in the app gets its missing locations.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "shopify_company_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Ids from find_shopify_companies."
+        },
+        "exclude_location_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Locations to leave out (ids from find_shopify_companies). Omit to add all."
+        },
+        "auto_add_locations": {
+          "type": "boolean",
+          "description": "Locations created on these companies in Shopify later join them in the app too. Default true."
+        }
+      },
+      "required": [
+        "shopify_company_ids"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "apply_pricing_removal",
+    "description": "Does it at once, changing the app’s data: taking pricing off a company (its list, every location's own list, and locations added later) or off some of its locations. The pricing itself isn't changed and others who have it keep it. Pricing an Active contract gives can't be removed here, only through the contract.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "company_id": {
+          "type": "string"
+        },
+        "location_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these locations. Omit for the whole company."
+        },
+        "pricing_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The pricing to remove."
+        }
+      },
+      "required": [
+        "company_id",
+        "pricing_ids"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "apply_contract",
+    "description": "Does it at once, changing the app’s data: a new contract for a company from existing pricing and order limits (each goes in as the contract's own copy). The merchant reviews it in the app's contract editor and saves, sends it to the buyers or activates it there.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "company_id": {
+          "type": "string"
+        },
+        "location_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only these locations. Omit for all of them."
+        },
+        "name": {
+          "type": "string"
+        },
+        "start_date": {
+          "type": "string",
+          "description": "YYYY-MM-DD. Omit for the earliest date it can start."
+        },
+        "end_date": {
+          "type": "string",
+          "description": "YYYY-MM-DD. Omit for no end date."
+        },
+        "buyer_must_approve": {
+          "type": "boolean"
+        },
+        "base_pricing_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Base pricing to include."
+        },
+        "quantity_pricing_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Quantity pricing to include."
+        },
+        "limit_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Order limits to include."
+        }
+      },
+      "required": [
+        "company_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "list_more_tools",
+    "description": "List the app's other tools (apply_pricing_change, apply_pricing_for_company, apply_limit_change, apply_new_pricing, apply_new_limit, apply_limit_delete, apply_pricing_delete, apply_pricing_assign_many, apply_default_pricing, apply_company_settings, apply_pricing_from_quotes, apply_contract_edit, apply_contract_action, apply_company_removal, apply_buyer_change, apply_location_edit, apply_order_decision, apply_registration_decision, apply_registration_form, find_quotes), or with name, one tool's input sche...",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "A tool to get the input schema of."
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
+    "name": "run_more_tool",
+    "description": "Run one of the app’s other tools (see list_more_tools) with its input. find_* tools read; apply_* tools change the app’s data at once.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "apply_pricing_change",
+            "apply_pricing_for_company",
+            "apply_limit_change",
+            "apply_new_pricing",
+            "apply_new_limit",
+            "apply_limit_delete",
+            "apply_pricing_delete",
+            "apply_pricing_assign_many",
+            "apply_default_pricing",
+            "apply_company_settings",
+            "apply_pricing_from_quotes",
+            "apply_contract_edit",
+            "apply_contract_action",
+            "apply_company_removal",
+            "apply_buyer_change",
+            "apply_location_edit",
+            "apply_order_decision",
+            "apply_registration_decision",
+            "apply_registration_form",
+            "find_quotes"
+          ]
+        },
+        "input": {
+          "type": "object",
+          "description": "The tool’s input, as list_more_tools describes it."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  }
+]
