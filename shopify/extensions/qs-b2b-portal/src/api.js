@@ -48,14 +48,16 @@ export function loadPortal(locationId) {
   return qsFetch(`/api/customer/portal?${contextParams({locationId})}`);
 }
 
-// The buyer's answer to a contract the seller sent them to approve at their location
-// (its Contract proposal card), for the version they see: kind 'approve', or 'changes'
-// with what should change. Returns { response } for the card
+// The buyer's answer on one of their company's contracts, for the version they see:
+// kind 'approve', 'decline' (a new version), 'changes' with what should change, 'cancel'
+// with why, or 'end-approve' / 'end-decline' to the seller's request to end it
+// (`requestAt` naming it). Returns { response } for the card
 // (api/customer/contract-response.js).
-export function answerContract(locationId, number, version, kind, message = '') {
+// `revision`: the one they saw — a proposal sent again keeps its version.
+export function answerContract(locationId, number, version, kind, message = '', revision = 0, requestAt = null) {
   return qsFetch('/api/customer/contract-response', {
     method: 'POST',
-    body: JSON.stringify({locationId, number, version, kind, message}),
+    body: JSON.stringify({locationId, number, version, revision, kind, message, ...(requestAt ? {requestAt} : {})}),
   });
 }
 

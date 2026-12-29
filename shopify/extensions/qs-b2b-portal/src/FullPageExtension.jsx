@@ -1,5 +1,5 @@
 import '@shopify/ui-extensions/preact';
-import {render} from 'preact';
+import {render, Fragment} from 'preact';
 import {useEffect, useRef, useState} from 'preact/hooks';
 import {answerContract, getRegistrationStatus, loadOrders, loadPortal} from './api.js';
 
@@ -71,7 +71,8 @@ function PortalPage() {
   }, [company?.id, location?.id]);
 
   // Once they approve a proposal it's activated (Scheduled or Active): the portal's data
-  // again, so it moves to its Upcoming contract or Contract card.
+  // again, so it moves to its Upcoming contract or Contract card. Any other answer too,
+  // so what needs them, at the top, follows it.
   const refreshPortal = () => {
     if (location) loadPortal(location.id).then(setPortal).catch(() => {});
   };
@@ -83,12 +84,13 @@ function PortalPage() {
     return <RequestPage item={open} email={account.email} business={portal?.business} onBack={() => setOpenId(null)} />;
   }
 
+  const needs = [portal?.proposal, portal?.contract, portal?.upcoming].find((c) => c?.action) || null;
   // Shopify gives the extension the company's and location's ids; their names come from the backend.
   const names = portal?.company ? `${portal.company}${portal.location ? ` · ${portal.location}` : ''}` : '';
   const subheading = company ? names : 'Quotes, business pricing and purchasing in one place';
 
   return (
-    <s-page heading="B2B Portal" subheading={subheading} inlineSize="large">
+    <s-page heading="B2B Portal" subheading={subheading} inlineSize="base">
       <s-button slot="primary-action" variant="primary" onClick={() => openQuotes()}>
         View all quotes
       </s-button>
@@ -102,20 +104,95 @@ function PortalPage() {
       <s-stack direction="block" gap="base">
         {error ? <s-banner tone="critical">{error}</s-banner> : null}
 
+        {/* What needs them: the contract waiting for their approval, or the seller's
+            request to end one (the backend's `action` / `actionText`), at the top of the
+            page. */}
+        {company && needs ? (
+          <s-section>
+            <s-stack direction="inline" gap="small-200" justifyContent="center" alignItems="center">
+              <s-text>{needs.actionText}</s-text>
+            </s-stack>
+          </s-section>
+        ) : null}
+
         {company
           ? <BusinessAccount names={names} business={portal?.business} loading={!portal} />
           : <BusinessRegistration registration={registration} />}
 
-        {company && portal?.contract ? <Contract contract={portal.contract} /> : null}
-        {company && portal?.upcoming ? <UpcomingContract key={portal.upcoming.number} contract={portal.upcoming} locationId={location?.id} locationName={portal.location} /> : null}
-        {company && portal?.proposal ? (
-          <UpcomingContract key={`${portal.proposal.number}-${portal.proposal.version}`} contract={portal.proposal} locationId={location?.id} locationName={portal.location} proposal onApproved={refreshPortal} />
+        {/* Its contracts in one section — the Active one, the next one scheduled and
+            one sent for approval — each a collapsible part, the one changed last first
+            (`lastUpdate`; on the same day, in that order) and open. */}
+        {company && (portal?.contract || portal?.upcoming || portal?.proposal || portal?.past?.length) ? (
+          <s-section heading="Contracts">
+            <s-stack direction="block" gap="base">
+              {contractParts(portal, location?.id, refreshPortal).map((part, n) => (
+                <Fragment key={part.key}>{part.render(n === 0)}</Fragment>
+              ))}
+            </s-stack>
+          </s-section>
         ) : null}
 
         <PortalOrders items={items} loading={loading} locationName={portal?.location} hasRequests={(portal?.requests || []).length > 0} onOpen={setOpenId} />
       </s-stack>
     </s-page>
   );
+}
+
+// The Contracts section's parts, the one changed last first (the backend's
+// `lastUpdate`, a date or time); on the same day, Contract, then Upcoming, then the
+// proposal — then the ones that are over (`past`). `render(open)`: the part, open or not.
+function contractParts(portal, locationId, refreshPortal) {
+  // A new version of one of their contracts waiting for them goes on that contract's card
+  // (its Version dropdown): one card per contract.
+  const updates = [portal.proposal].filter((p) => p?.update);
+  const waitingFor = (c) => (c ? updates.find((u) => u.number === c.number) || null : null);
+  const merged = new Set([portal.contract, portal.upcoming].map(waitingFor).filter(Boolean));
+  const latest = (c) => [c?.lastUpdate, waitingFor(c)?.lastUpdate].filter(Boolean).map(String).sort().pop() || '';
+  const parts = [
+    portal.contract && {
+      key: `contract-${portal.contract.number}`,
+      at: latest(portal.contract),
+      render: (open) => <Contract contract={portal.contract} waiting={waitingFor(portal.contract)} locationId={locationId} onAnswered={refreshPortal} open={open} />,
+    },
+    portal.upcoming && {
+      key: `upcoming-${portal.upcoming.number}`,
+      at: latest(portal.upcoming),
+      render: (open) => (
+        <UpcomingContract
+          contract={portal.upcoming}
+          waiting={waitingFor(portal.upcoming)}
+          locationId={locationId}
+          locationName={portal.location}
+          onApproved={refreshPortal}
+          onAnswered={refreshPortal}
+          open={open}
+        />
+      ),
+    },
+    portal.proposal && !merged.has(portal.proposal) && {
+      key: `proposal-${portal.proposal.number}-${portal.proposal.version}`,
+      at: portal.proposal.lastUpdate,
+      render: (open) => (
+        <UpcomingContract
+          contract={portal.proposal}
+          locationId={locationId}
+          locationName={portal.location}
+          proposal
+          onApproved={refreshPortal}
+          onAnswered={refreshPortal}
+          open={open}
+        />
+      ),
+    },
+  ].filter(Boolean);
+  const at = (p) => String(p.at || '');
+  // Then the ones that are over but stay (one they approved, or that was in force), the
+  // one that ended last first: read-only.
+  const past = (portal.past || []).map((c) => ({
+    key: `past-${c.number}`,
+    render: (open) => <Contract contract={c} ids={`past-${c.number}`.toLowerCase().replace(/[^a-z0-9-]/g, '-')} locationId={locationId} over open={open} />,
+  }));
+  return [...parts.map((p, i) => ({...p, i})).sort((a, b) => (at(a) < at(b) ? 1 : at(a) > at(b) ? -1 : a.i - b.i)), ...past];
 }
 
 function BusinessAccount({names, business, loading}) {
@@ -147,195 +224,361 @@ function BusinessAccount({names, business, loading}) {
             </s-grid>
           </s-query-container>
         ) : null}
+        {/* The weekly or monthly maximum in force at the location, whatever sets it (the
+            contract's order limit or one outside it): its quota, as the Contract card shows. */}
+        {business?.quota ? <Quota quota={business.quota} note={business.quota.contract ? `From contract ${business.quota.contract}` : null} /> : null}
+        {/* What it buys under outside its contract: its own pricing and order limits. */}
+        {business ? <TermBoxes terms={business.regular || {pricing: [], limits: [], limitDetails: []}} ids="own" /> : null}
       </s-stack>
     </s-section>
   );
 }
 
-// The company's contract with the seller (the B2B app → Contracts), read-only, laid
-// out as Business account above it: its name, number, version and dates, then its
-// pricing (each with its rule, and View details when that line doesn't say all of
-// it) beside its order limits; Version history is its action.
-function Contract({contract}) {
-  const facts = [
-    {label: 'Number', value: contract.number},
-    {label: 'Version', value: String(contract.version)},
-    ...(contract.start || contract.end
-      ? [{label: 'Start date', value: contract.start || '—'}, {label: 'End date', value: contract.end || 'No end date'}]
-      : [{label: 'Dates', value: contract.dates}]),
-  ];
-  // A pricing's line counts its rules ("2 rules") or leaves its own prices out: its
-  // View details shows them all.
-  const moreIn = (p) => {
-    const d = contract.details?.[p];
-    return !!d && (d.own.length > 0 || d.rows.map((r) => `${r.on}: ${r.adjust}`).join(' · ') !== contract.rules?.[p]);
-  };
-  const both = contract.pricing.length > 0 && contract.limits.length > 0;
-  // An order limit's line in full (its View details), found by its line.
-  const limitDetail = (t) => (contract.limitDetails || []).find((d) => d.text === t && d.rows.length);
+// A contract's terms, or what the location buys under outside its contract (the
+// backend's business.regular), always as two boxes: Pricing — "Base pricing" and
+// "Quantity pricing" — beside Order limits — "Order limit" and "Product limit". Each
+// line's View details lists what it has (PricingList, LimitList), or says it has none.
+// `ids`: its modals' prefix; `number`: the contract's, for their headings.
+function TermBoxes({terms, ids, number = null}) {
+  // A pricing with nothing to show (no rule) isn't listed.
+  const shows = (p) => !!terms.details?.[p];
+  const kinds = pricingKinds(terms);
+  const cards = terms.limitDetails || [];
+  const box = (label, lines) => (
+    <s-stack direction="block" gap="small-200">
+      <s-text color="subdued">{label}</s-text>
+      <s-box border="base" borderRadius="base" padding="base">
+        <s-stack direction="block" gap="base">
+          {lines.map(([title, modal], i) => (
+            <s-stack key={modal} direction="block" gap="base">
+              {i ? <s-divider /> : null}
+              <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
+                <s-text type="strong">{title}</s-text>
+                <s-link command="--show" commandFor={modal}>
+                  View details
+                </s-link>
+              </s-grid>
+            </s-stack>
+          ))}
+        </s-stack>
+      </s-box>
+    </s-stack>
+  );
   return (
-    <s-section>
-      <s-stack direction="block" gap="base">
-        <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
-          <s-stack direction="inline" gap="base" alignItems="center">
-            <s-heading>Contract</s-heading>
-            <s-badge>Active</s-badge>
-          </s-stack>
-          <s-stack direction="inline" gap="small-200">
-            {contract.history?.length ? (
-              <s-button command="--show" commandFor="contract-history">
-                Version history
-              </s-button>
-            ) : null}
-          </s-stack>
+    <>
+      <s-query-container>
+        <s-grid gridTemplateColumns="@container (inline-size > 400px) 1fr 1fr, 1fr" gap="base">
+          {box('Pricing', [
+            ['Base pricing', `${ids}-base-pricing`],
+            ['Quantity pricing', `${ids}-quantity-pricing`],
+          ])}
+          {box('Order limits', [
+            ['Order limit', `${ids}-order-limits`],
+            ['Product limit', `${ids}-product-limits`],
+          ])}
         </s-grid>
-        <ContractName name={contract.name} logId={contract.activities?.length ? 'contract-activities' : null} />
-        <s-query-container>
-          <s-stack direction="block" gap="base">
-            <s-grid gridTemplateColumns="@container (inline-size > 560px) 1fr 1fr 1fr 1fr, 1fr 1fr" gap="base">
-              {facts.map((f) => (
-                <s-stack key={f.label} direction="block" gap="small-300">
-                  <s-text color="subdued">{f.label}</s-text>
-                  <s-text type="strong">{f.value}</s-text>
-                </s-stack>
-              ))}
-            </s-grid>
-            <s-grid gridTemplateColumns={both ? '@container (inline-size > 640px) 1fr 1fr, 1fr' : '1fr'} gap="base">
-              {contract.pricing.length > 0 ? (
-                <s-stack direction="block" gap="small-200">
-                  <s-text color="subdued">Pricing</s-text>
-                  <s-box border="base" borderRadius="base" padding="base">
-                    <s-stack direction="block" gap="base">
-                      {/* Each pricing, its rule under it: "10–49 units: 5% off · 50+
-                          units: 10% off", "2 rules". */}
-                      {contract.pricing.map((p, i) => (
-                        <s-stack key={p} direction="block" gap="base">
-                          {i ? <s-divider /> : null}
-                          <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
-                            <s-stack direction="block" gap="small-300">
-                              <s-text type="strong">{p}</s-text>
-                              {contract.rules?.[p] ? <s-text color="subdued">{contract.rules[p]}</s-text> : null}
-                            </s-stack>
-                            {moreIn(p) ? (
-                              <s-link command="--show" commandFor={`pricing-rules-${i}`}>
-                                View details
-                              </s-link>
-                            ) : (
-                              <s-box />
-                            )}
-                          </s-grid>
-                        </s-stack>
-                      ))}
-                    </s-stack>
-                  </s-box>
-                </s-stack>
-              ) : null}
-              {contract.limits.length > 0 ? (
-                <s-stack direction="block" gap="small-200">
-                  <s-text color="subdued">Order limits</s-text>
-                  <s-box border="base" borderRadius="base" padding="base">
-                    <s-stack direction="block" gap="base">
-                      {/* Each limit, its View details at the right as a pricing's. */}
-                      {contract.limits.map((t, i) => (
-                        <s-stack key={t} direction="block" gap="base">
-                          {i ? <s-divider /> : null}
-                          <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
-                            <s-text>{t}</s-text>
-                            {limitDetail(t) ? (
-                              <s-link command="--show" commandFor={`limit-details-${i}`}>
-                                View details
-                              </s-link>
-                            ) : (
-                              <s-box />
-                            )}
-                          </s-grid>
-                        </s-stack>
-                      ))}
-                    </s-stack>
-                  </s-box>
-                </s-stack>
-              ) : null}
-            </s-grid>
-          </s-stack>
-        </s-query-container>
-      </s-stack>
-      {contract.history?.length ? <ContractHistory contract={contract} /> : null}
-      {contract.activities?.length ? <ActivityLog id="contract-activities" number={contract.number} activities={contract.activities} /> : null}
-      {contract.limits.map((t, i) => (limitDetail(t) ? <LimitDetails key={t} id={`limit-details-${i}`} detail={limitDetail(t)} /> : null))}
-      {contract.pricing.map((p, i) =>
-        moreIn(p) ? (
-          <PricingRules key={p} id={`pricing-rules-${i}`} name={p} details={contract.details[p]} prices={(contract.prices || []).filter((e) => e.pricing === p)} />
-        ) : null,
-      )}
-    </s-section>
+      </s-query-container>
+      <PricingList id={`${ids}-base-pricing`} title="Base pricing" number={number} names={kinds.base.filter(shows)} contract={terms} previews />
+      <PricingList id={`${ids}-quantity-pricing`} title="Quantity pricing" number={number} names={kinds.quantity.filter(shows)} contract={terms} />
+      <LimitList id={`${ids}-order-limits`} title="Order limits" number={number} cards={cards.filter((c) => c.kind === 'order')} />
+      <LimitList id={`${ids}-product-limits`} title="Product limits" number={number} cards={cards.filter((c) => c.kind !== 'order')} />
+    </>
   );
 }
 
-// A pricing's rules in full (its View details on the contract card), as a table: what
-// each rule covers and its price — "Collection A · 15% off", in the order they apply —
-// then each product with its own price ("Home Jersey HAALAND · $79"). Its Preview
-// prices turns the modal into its price screen (a modal can't open another one):
-// what the buyer pays for the products this pricing prices, with Back to rules.
-// From the backend (api/customer/portal.js contractRules, contractPrices).
-// A contract that hasn't started at the location, on its own card under the Contract
-// card, laid out as it: its heading and badge, its name, its number, version and
-// dates, then its pricing (each with its rule) beside its order limits (each with View
-// details, as the contract card's).
-//   Upcoming contract (Scheduled, `proposal` false): read-only — it's agreed and
-//     starts on its date. Preview prices shows what the buyer pays once it starts.
-//   Contract proposal (Proposed): the seller sent it for the buyer to approve. They
-//     answer it from the card — Approve, or Request changes (a modal asking what
-//     should change) — for the version they see; their answers are in its Activities
-//     log. Approved, it's activated straight away (Scheduled, or Active when it starts
-//     today): `onApproved` loads the portal again, so it moves to that card.
-// From the backend (api/customer/portal.js notStartedContracts).
-function UpcomingContract({contract, locationId, locationName, proposal = false, onApproved}) {
-  const ids = proposal ? 'proposal' : 'upcoming';
-  const [response, setResponse] = useState(contract.response || null);
-  // The seller declined their request for changes, with a reply: Request rejected (until
-  // they answer again).
-  const [declined, setDeclined] = useState(contract.declined || null);
-  // Their request for changes is with the seller: Awaiting review, and no Approve.
-  const awaiting = proposal && response?.kind === 'changes' && !declined;
-  // They asked to cancel it (Request cancellation, with why — a proposal, or an
-  // upcoming one that needs their approval): Cancellation requested, and no Approve.
-  // The seller can delete it only then.
-  const cancelRequested = response?.kind === 'cancel';
-  const canCancel = (proposal || contract.approval) && !cancelRequested;
-  // Every answer they sent on it, newest first — approvals, and requests for changes or
-  // cancellation with where they stand (its Activities log).
-  const [activities, setActivities] = useState(contract.activities || []);
-  const [sending, setSending] = useState(null); // 'approve' | 'changes' | 'cancel' while sent
-  const [message, setMessage] = useState('');
-  const [reason, setReason] = useState(''); // why they want to cancel it
-  const [error, setError] = useState(null); // {kind, text} of a send that failed
-  const changesModal = useRef(null);
-  const cancelModal = useRef(null);
-  const send = async (kind) => {
+// A kind of limits (Business account's "Order limit" or "Product limit", its View
+// details), listed as the Activities log lists answers: each limit's name and line —
+// and the contract whose limit applies instead — opening (›) its rules on their own
+// screen. Without any, it says so.
+function LimitList({id, title, number = null, cards}) {
+  const [open, setOpen] = useState(null); // the limit open, by its place in `cards`
+  const card = open == null ? null : cards[open];
+  return (
+    <s-modal id={id} heading={card ? card.name : number ? `${title} · ${number}` : title} size={card ? 'large' : undefined} onAfterHide={() => setOpen(null)}>
+      {card ? (
+        <LimitTable detail={card} />
+      ) : cards.length ? (
+        <s-stack direction="block" gap="base">
+          {cards.map((c, i) => {
+            const opens = !!c.rows?.length;
+            const row = (
+              <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
+                <s-stack direction="block" gap="small-300">
+                  <s-text type="strong">{c.name}</s-text>
+                  <s-text color="subdued">{c.text}</s-text>
+                  {c.replacedBy ? <s-text color="subdued">{`Replaced by contract ${c.replacedBy}`}</s-text> : null}
+                </s-stack>
+                {opens ? <s-icon type="chevron-right" /> : <s-box />}
+              </s-grid>
+            );
+            return (
+              <s-stack key={`${i}-${c.name}`} direction="block" gap="base">
+                {i ? <s-divider /> : null}
+                {opens ? (
+                  <s-clickable onClick={() => setOpen(i)} accessibilityLabel={`Open ${c.name}`}>
+                    {row}
+                  </s-clickable>
+                ) : (
+                  row
+                )}
+              </s-stack>
+            );
+          })}
+        </s-stack>
+      ) : (
+        <s-text color="subdued">{`No ${title.toLowerCase()}.`}</s-text>
+      )}
+      {card ? (
+        <s-button slot="secondary-actions" onClick={() => setOpen(null)}>
+          {`Back to ${title.toLowerCase()}`}
+        </s-button>
+      ) : null}
+      <s-button slot="secondary-actions" command="--hide" commandFor={id}>
+        Close
+      </s-button>
+    </s-modal>
+  );
+}
+
+// A weekly or monthly maximum's quota on the Contract card, under its number and
+// dates (or on Business account when the order limit isn't a contract's): what the
+// location has ordered this period against the maximum, as a progress bar, and what's
+// left of it (red once a maximum that blocks is used up).
+// `note` beside "Ordered this week" (Business account: the contract that sets it).
+function Quota({quota, note = null}) {
+  const money = (n) => new Intl.NumberFormat('en-US', {style: 'currency', currency: quota.currency || 'USD'}).format(n).replace(/\.00$/, '');
+  const used = `${money(quota.spent)} of ${money(quota.cap)}`;
+  return (
+    <s-stack direction="block" gap="small-200">
+      <s-stack direction="inline" justifyContent="space-between" gap="base">
+        <s-stack direction="inline" gap="small-200">
+          <s-text>{`Ordered this ${quota.period}`}</s-text>
+          {note ? <s-text color="subdued">{note}</s-text> : null}
+        </s-stack>
+        <s-text color="subdued">{used}</s-text>
+      </s-stack>
+      {/* Never 0: with no value Shopify's bar is indeterminate and animates. A sliver
+          of the maximum reads as empty. */}
+      <s-progress
+        value={Math.max(Math.min(quota.spent, quota.cap), quota.cap / 1e6)}
+        max={quota.cap}
+        tone={!quota.review && quota.left <= 0 ? 'critical' : 'auto'}
+        accessibilityLabel={`${used} ordered this ${quota.period}`}
+      />
+      <s-text color="subdued">{`${money(quota.left)} left this ${quota.period}${quota.review ? ' before review' : ''}`}</s-text>
+    </s-stack>
+  );
+}
+
+// A contract in Contracts, framed: its header — title, where it stands (a badge, given
+// `status`), its number and dates, and a chevron — opens and closes the rest.
+// `open`: open at first.
+// `tag`: a second badge — a request of theirs awaiting the seller, or the seller's
+// request to end it.
+// `note`: a line under its number and dates, outside what opens the card (it can hold a
+// link). Its badges are always on one row, the title's (under it on a narrow screen): the
+// title is cut to leave them room (titleRoom), its `suffix` kept whole; cut, hovering the
+// header shows it uncut, in a tooltip (`tipId`: its id), and screen readers read it uncut.
+function ContractPart({title, suffix = null, status, tag = null, meta, note = null, tipId = null, open = false, children}) {
+  const [isOpen, setOpen] = useState(open);
+  const fullTitle = cardTitle(title, suffix);
+  const shownTitle = cardTitle(title, suffix, titleRoom([status, tag].filter(Boolean)));
+  const tip = tipId && shownTitle !== fullTitle ? tipId : undefined;
+  return (
+    <s-box border="base" borderRadius="base" padding="base">
+      <s-stack direction="block" gap="base">
+        <s-stack direction="block" gap="small-300">
+          <s-query-container>
+            <s-clickable interestFor={tip} onClick={() => setOpen(!isOpen)} accessibilityLabel={`${isOpen ? 'Hide' : 'Show'} ${fullTitle.toLowerCase()} ${meta}`}>
+              <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
+                <s-stack direction="block" gap="small-300">
+                  <s-grid gridTemplateColumns="@container (inline-size > 480px) auto max-content, 1fr" justifyContent="start" gap="small-200" alignItems="center">
+                    <s-heading>{shownTitle}</s-heading>
+                    <s-stack direction="inline" gap="small-200" alignItems="center">
+                      {status ? <s-badge>{status}</s-badge> : null}
+                      {tag ? <s-badge>{tag}</s-badge> : null}
+                    </s-stack>
+                  </s-grid>
+                  <s-text color="subdued">{meta}</s-text>
+                </s-stack>
+                <s-icon type={isOpen ? 'chevron-up' : 'chevron-down'} />
+              </s-grid>
+            </s-clickable>
+            {tip ? <s-tooltip id={tip}>{fullTitle}</s-tooltip> : null}
+          </s-query-container>
+          {note}
+        </s-stack>
+        {isOpen ? (
+          <>
+            <s-divider />
+            {children}
+          </>
+        ) : null}
+      </s-stack>
+    </s-box>
+  );
+}
+
+// A contract's pricings by kind (the backend's contractRules): its base and its
+// quantity pricings — on its card, each kind one line listed in its View details
+// (PricingList) — and `listed`, both; any other keeps its own line.
+function pricingKinds(contract) {
+  const base = contract.pricing.filter((p) => (contract.basePricing || []).includes(p));
+  const quantity = contract.pricing.filter((p) => !base.includes(p) && (contract.quantityPricing || []).includes(p));
+  return {base, quantity, listed: [...base, ...quantity]};
+}
+
+// The seller declined their request (for changes, or to cancel it): a banner on top of
+// the card saying so, the seller's reply opened from its link (`messageId`: its modal,
+// SellerMessage). They can close it (✕, dismissible); closed,
+// it isn't shown again for that decline — kept in the extension's storage (this
+// browser: shopify.storage), read before it shows so it doesn't flash.
+const DISMISSED_KEY = 'dismissedDeclines';
+function DeclinedBanner({number, m, messageId}) {
+  const key = `${number}@${m.time || m.at}`;
+  const [hidden, setHidden] = useState(true);
+  useEffect(() => {
+    let active = true;
+    shopify.storage
+      .read(DISMISSED_KEY)
+      .then((list) => active && setHidden(Array.isArray(list) && list.includes(key)))
+      .catch(() => active && setHidden(false));
+    return () => {
+      active = false;
+    };
+  }, [key]);
+  const dismiss = () => {
+    setHidden(true);
+    shopify.storage
+      .read(DISMISSED_KEY)
+      .then((list) => shopify.storage.write(DISMISSED_KEY, [...(Array.isArray(list) ? list : []), key]))
+      .catch(() => {});
+  };
+  if (hidden) return null;
+  return (
+    <s-banner
+      tone="info"
+      heading={`${m.kind === 'declined-cancel' ? 'The seller declined your cancellation request' : 'The seller declined your request for changes'} · ${m.at}`}
+      dismissible
+      onDismiss={dismiss}
+    >
+      <s-link command="--show" commandFor={messageId}>
+        Seller’s message
+      </s-link>
+    </s-banner>
+  );
+}
+
+// The seller's message — with their request to end (or cancel) a contract, with a version
+// they sent, or declining a request — on its own (Seller's message on the card).
+function SellerMessage({id, number, at, message}) {
+  return (
+    <s-modal id={id} heading={`Seller’s message · ${number}`}>
+      <s-stack direction="block" gap="small-300">
+        <s-text color="subdued">{at ? `Message from the seller · ${at}` : 'Message from the seller'}</s-text>
+        <s-text>{message}</s-text>
+      </s-stack>
+      <s-button slot="secondary-actions" command="--hide" commandFor={id}>
+        Close
+      </s-button>
+    </s-modal>
+  );
+}
+
+// A contract's Version dropdown, while a new version of it waits for them: that one (to
+// answer — shown first) or the version they approved (in force, or still starting on its
+// date). One card per contract.
+// `compact`: as wide as its column, the version picked by its number alone (the card's
+// badge says where it stands); In force stays beside it in the list while the other's shown.
+function VersionPicker({id, current, waiting, shown, onChange, running = false, compact = false}) {
+  const standing = compact && shown === 'current' ? '' : ` · ${running ? 'In force' : `Starts ${current.start || 'on its date'}`}`;
+  return (
+    <s-box inlineSize={compact ? '100%' : '300px'}>
+      <s-select id={id} label="Version" value={shown} onChange={(e) => onChange(/** @type {HTMLSelectElement} */ (e.currentTarget).value)}>
+        <s-option value="new">{`Version ${waiting.version}`}</s-option>
+        <s-option value="current">{`Version ${current.version}${standing}`}</s-option>
+      </s-select>
+    </s-box>
+  );
+}
+
+// How many characters of a contract card's title fit on one row with its badges: the row
+// is about 546px wide on a computer, a title's character 9.5px, a badge 12px and 6.3px a
+// character, 8px between them. (By characters: s-heading has no line clamp here.)
+const titleRoom = (badges) => Math.max(16, Math.floor((546 - badges.reduce((w, b) => w + 20 + b.length * 6.3, 0)) / 9.5));
+
+// A contract card's title: its name and, with one, ` · suffix` ("Version 2"). Over `max`
+// characters the name is cut with "…", to no less than 12; the suffix always shows whole.
+function cardTitle(name, suffix = null, max = Infinity) {
+  const end = suffix ? ` · ${suffix}` : '';
+  const chars = Array.from(name.normalize('NFC'));
+  const room = Math.max(12, max - end.length);
+  return `${chars.length > room ? `${chars.slice(0, room - 1).join('').trimEnd()}…` : name}${end}`;
+}
+
+// A contract card's facts: Applied location, then its dates, in even columns — while a new
+// version waits, after the Version dropdown (`picker`), on the same row. `where`: the
+// backend's appliedLocations — 'all' or names, theirs first — as "All locations", "Hanoi"
+// or "Hanoi and 3 more", all of them on hover (`id`: that tooltip's); not shown when the
+// backend doesn't say. Inside an s-query-container.
+function ContractFacts({id, where, dates, picker = null}) {
+  const names = Array.isArray(where) ? where : [];
+  const place = where === 'all' ? 'All locations' : names.length > 1 ? `${names[0]} and ${names.length - 1} more` : names[0];
+  const placeFact = place ? (
+    <s-stack direction="block" gap="small-300">
+      <s-text color="subdued">Applied location</s-text>
+      {names.length > 1 ? (
+        <s-stack direction="inline">
+          <s-clickable interestFor={id} accessibilityLabel={`Applied location: ${names.join(', ')}`}>
+            <s-text type="strong">{place}</s-text>
+          </s-clickable>
+          <s-tooltip id={id}>{names.join(', ')}</s-tooltip>
+        </s-stack>
+      ) : (
+        <s-text type="strong">{place}</s-text>
+      )}
+    </s-stack>
+  ) : null;
+  const dateFacts = dates.map((f) => (
+    <s-stack key={f.label} direction="block" gap="small-300">
+      <s-text color="subdued">{f.label}</s-text>
+      <s-text type="strong">{f.value}</s-text>
+    </s-stack>
+  ));
+  const columns = dates.length + (placeFact ? 1 : 0) + (picker ? 1 : 0);
+  return (
+    <s-grid
+      gridTemplateColumns={columns > 2 ? `@container (inline-size > ${columns > 3 ? 520 : 480}px) ${Array(columns).fill('1fr').join(' ')}, 1fr 1fr` : '1fr 1fr'}
+      gap="base"
+      alignItems={picker ? 'center' : 'start'}
+    >
+      {picker}
+      {placeFact}
+      {dateFacts}
+    </s-grid>
+  );
+}
+
+// When a contract (or a version of it) starts and ends, as its card's facts.
+const datesOf = (c) =>
+  c.start || c.end || !c.dates
+    ? [{label: 'Start date', value: c.start || '—'}, {label: 'End date', value: c.end || 'No end date'}]
+    : [{label: 'Dates', value: c.dates}];
+
+// Sends their answer on a contract (api/customer/contract-response.js) — `kind`, with a
+// message, `requestAt` for their answer to the seller's request to end it — and says why
+// when it couldn't (the backend's {error}): { send, sending (the kind being sent),
+// error ({kind, text}) }. Sent, `onSent(kind, response)`.
+function useAnswer(locationId, contract, onSent) {
+  const [sending, setSending] = useState(null);
+  const [error, setError] = useState(null);
+  const send = async (kind, message = '', requestAt = null) => {
     setSending(kind);
     setError(null);
     try {
-      const text = kind === 'changes' ? message.trim() : kind === 'cancel' ? reason.trim() : '';
-      const result = await answerContract(locationId, contract.number, contract.version, kind, text);
-      setResponse(result.response);
-      setDeclined(null);
-      // Their new answer joins the log on top and closes the request awaiting review.
-      setActivities((list) => [
-        {...result.response, version: contract.version, status: kind === 'approve' ? null : 'Awaiting review', reply: null},
-        ...list.map((q) => (q.status === 'Awaiting review' ? {...q, status: 'Closed'} : q)),
-      ]);
-      // Approved, it's been activated: it moves to its Upcoming contract or Contract card.
-      if (kind === 'approve') onApproved?.();
-      if (kind === 'changes') {
-        setMessage('');
-        changesModal.current?.hideOverlay?.();
-      }
-      if (kind === 'cancel') {
-        setReason('');
-        cancelModal.current?.hideOverlay?.();
-      }
+      const result = await answerContract(locationId, contract.number, contract.version, kind, message, contract.revision || 0, requestAt);
+      onSent(kind, result.response);
     } catch (err) {
-      // The backend says why (a new version was sent, it expired…) as {error}.
       let text = 'We couldn’t send your answer. Try again.';
       try {
         text = JSON.parse(err.message).error || text;
@@ -347,205 +590,842 @@ function UpcomingContract({contract, locationId, locationName, proposal = false,
       setSending(null);
     }
   };
+  return {send, sending, error};
+}
+
+// Their answer as the card shows it, kept up with what they send from it; the portal's
+// data loaded again (after an answer) wins.
+function useStanding(contract) {
+  const [response, setResponse] = useState(contract.response || null);
+  const [declined, setDeclined] = useState(contract.declined || null);
+  useEffect(() => {
+    setResponse(contract.response || null);
+    setDeclined(contract.declined || null);
+  }, [contract.response, contract.declined]);
+  return {response, setResponse, declined, setDeclined};
+}
+
+// Request changes, Request cancellation (an Upcoming contract or the Contract) and
+// Decline (a new version) — their modals, as the prototype's (a new contract's Decline,
+// with its two choices, has its own). `modalRef` closes it once sent.
+function MessageModal({id, modalRef, heading, label, value, setValue, error, sending, kind, critical = false, action = 'Send', required = true, note = null, onSend}) {
+  return (
+    <s-modal ref={modalRef} id={id} heading={heading}>
+      <s-stack direction="block" gap="base">
+        {error?.kind === kind ? <s-banner tone="critical">{error.text}</s-banner> : null}
+        {note ? <s-text>{note}</s-text> : null}
+        <s-text-area label={label} value={value} rows={required ? 4 : 3} onInput={(e) => setValue(e.target.value)} />
+      </s-stack>
+      <s-button
+        slot="primary-action"
+        variant="primary"
+        tone={critical ? 'critical' : undefined}
+        loading={sending === kind}
+        disabled={(required && !value.trim()) || !!sending}
+        onClick={onSend}
+      >
+        {action}
+      </s-button>
+      <s-button slot="secondary-actions" command="--hide" commandFor={id}>
+        Cancel
+      </s-button>
+    </s-modal>
+  );
+}
+
+// The company's contract with the seller (the B2B app → Contracts), laid out as
+// Business account above it: its name, number, version and dates, then its pricing
+// beside its order limits; Version history and Activities log are its links. As the
+// prototype's storefront ContractCard:
+//   One saved with Buyer must approve (`approval`) can be asked, under Request
+//   adjustment, to change (Request changes) or to cancel (Request cancellation, with
+//   why) — one kind at a time. It stays Active all along, with "Change request awaiting
+//   review" / "Cancellation request awaiting review" beside it until the seller answers;
+//   asked to change, Request adjustment is Request more changes meanwhile.
+//   Not while a new version waits for them (`newVersion`: they answer that one on its own
+//   card): Request adjustment is disabled ("Version 2 is waiting for your answer").
+//   The seller asked to end it (`endAsked`; they can't end it on their own): "End
+//   requested by seller", with their reason, until they answer —
+//   Approve ending (it ends right away) or Decline (with why, if they want; it stays in
+//   force). Meanwhile no requests.
+// From the backend (api/customer/portal.js standing). `ids`: its modals' ids, unique on
+// the page.
+function Contract({contract, ids = 'contract', locationId, onAnswered = null, open = false, waiting = null, over = false}) {
+  // A new version of it waiting for them (`waiting`): picked in its Version dropdown —
+  // shown first — or the version in force. One card per contract.
+  const [shown, setShown] = useState('new');
+  // Its order limit's weekly or monthly maximum, with what's ordered (the backend's quotaAt).
+  const quota = (contract.limitDetails || []).find((d) => d.quota)?.quota || null;
+  const {response, setResponse, declined, setDeclined} = useStanding(contract);
+  const [endAsked, setEndAsked] = useState(contract.endAsked || null);
+  useEffect(() => setEndAsked(contract.endAsked || null), [contract.endAsked]);
+  // Over (`over`: the B2B Portal keeps one they approved, or that was in force): read-only.
+  const versionWaits = !over && !!contract.approval && !!contract.newVersion && !endAsked;
+  const requestable = !over && !!contract.approval && !endAsked && !versionWaits;
+  const cancelRequested = requestable && response?.kind === 'cancel' && !declined;
+  const awaiting = requestable && response?.kind === 'changes' && !declined;
+  const canAskChanges = requestable && !cancelRequested;
+  const canAskCancel = requestable && !cancelRequested && !awaiting;
+  const logId = contract.activities?.length ? `${ids}-activities` : null;
+  const historyId = contract.history?.length ? `${ids}-history` : null;
+  const name = contract.name || 'Contract';
+  const newVersion = waiting && shown === 'new' ? `Version ${waiting.version}` : null;
+  const waitingIds = waiting ? `${ids}-v${waiting.version}` : null;
+  const where = (newVersion ? waiting : contract).appliedLocations;
+  const [message, setMessage] = useState('');
+  const [reason, setReason] = useState(''); // why they want to cancel it
+  const [why, setWhy] = useState(''); // why they decline ending it
+  const changesModal = useRef(null);
+  const cancelModal = useRef(null);
+  const endApproveModal = useRef(null);
+  const endDeclineModal = useRef(null);
+  const {send, sending, error} = useAnswer(locationId, contract, (kind, sent) => {
+    if (kind === 'end-approve' || kind === 'end-decline') {
+      setEndAsked(null);
+      setWhy('');
+      (kind === 'end-approve' ? endApproveModal : endDeclineModal).current?.hideOverlay?.();
+    } else {
+      setResponse(sent);
+      setDeclined(null);
+      setMessage('');
+      setReason('');
+      (kind === 'changes' ? changesModal : cancelModal).current?.hideOverlay?.();
+    }
+    onAnswered?.();
+  });
+  return (
+    <ContractPart
+      // Its name as the title (the section says Contracts; its number is under it),
+      // with the new version waiting for them while it's the one shown.
+      title={name}
+      suffix={newVersion}
+      tipId={`${ids}-title`}
+      // Over: how it ended (Ended, Expired, Cancelled). Else Active — not while the new
+      // version waiting for them is the one shown: it has its own badges.
+      status={contract.status || (waiting && shown === 'new' ? null : 'Active')}
+      tag={
+        waiting && shown === 'new'
+          ? 'Awaiting your approval'
+          : endAsked
+            ? 'End requested by seller'
+            : cancelRequested
+              ? 'Cancellation request awaiting review'
+              : awaiting
+                ? 'Change request awaiting review'
+                : null
+      }
+      meta={[
+        // Its number; its dates are in the card (the shown version's).
+        contract.number,
+        // Over: when ("Ended Aug 21, 2026").
+        contract.status && contract.closedOn ? `${contract.status} ${contract.closedOn}` : null,
+        // A new version waiting for them, said so.
+        waiting ? `Version ${waiting.version} is waiting for your approval.` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')}
+      // The new version shown: how many changes it makes from the one they approved, with What changed beside.
+      note={
+        newVersion && waiting.changed ? (
+          <>
+            <s-stack direction="inline" gap="small-200" alignItems="center">
+              <s-text color="subdued">{`${changesText(changeCount(waiting.changed))} from version ${waiting.inForce || waiting.version - 1}`}</s-text>
+              <s-link command="--show" commandFor={`${waitingIds}-version-changes`}>
+                What changed
+              </s-link>
+            </s-stack>
+            <ChangesModal id={`${waitingIds}-version-changes`} contract={waiting} versionCard />
+          </>
+        ) : null
+      }
+      open={open}
+    >
+      {/* A new version waiting: the Version dropdown and the facts of the version it shows, on one row. */}
+      {waiting ? (
+        <s-query-container>
+          <ContractFacts
+            id={`${ids}-locations`}
+            where={where}
+            dates={datesOf(newVersion ? waiting : contract)}
+            picker={<VersionPicker id={`${ids}-version`} current={contract} waiting={waiting} running compact shown={shown} onChange={setShown} />}
+          />
+        </s-query-container>
+      ) : null}
+      {waiting && shown === 'new' ? (
+        <UpcomingContract bare onContractCard proposal contract={waiting} ids={waitingIds} locationId={locationId} onApproved={onAnswered} onAnswered={onAnswered} />
+      ) : (
+      <>
+      <s-stack direction="block" gap="base">
+        {/* The seller declined their request: a box on top, which they can close, with a link to their reply. */}
+        {contract.sellerMessage?.kind?.startsWith('declined') && !over ? <DeclinedBanner number={contract.number} m={contract.sellerMessage} messageId={`${ids}-seller-message`} /> : null}
+        <s-query-container>
+          <s-stack direction="block" gap="base">
+            {/* Beside the Version dropdown while a new version waits. */}
+            {waiting ? null : <ContractFacts id={`${ids}-locations`} where={where} dates={datesOf(contract)} />}
+            {quota ? <Quota quota={quota} /> : null}
+            {/* Pricing and Order limits, as Business account's. */}
+            <TermBoxes terms={contract} ids={ids} number={contract.number} />
+          </s-stack>
+        </s-query-container>
+        {awaiting || cancelRequested ? <s-text color="subdued">Your current terms still apply until the seller replies.</s-text> : null}
+        {versionWaits ? <s-text color="subdued">{`Version ${contract.newVersion} is waiting for your answer.`}</s-text> : null}
+        {/* The seller's message sent with it (not a decline: that's the box on top), said so, opened on its own. */}
+        {contract.sellerMessage?.kind === 'sent' && !endAsked && !over ? (
+          <s-paragraph color="subdued">
+            {`The seller sent a message with this version on ${contract.sellerMessage.at}. `}
+            <s-link command="--show" commandFor={`${ids}-seller-message`}>
+              Seller’s message
+            </s-link>
+          </s-paragraph>
+        ) : null}
+        {endAsked ? (
+          <s-paragraph color="subdued">
+            {`The seller asked to end this contract on ${endAsked.at}. It stays in force until you answer.`}
+            {/* Their reason, in its own modal. */}
+            {endAsked.message ? (
+              <>
+                {' '}
+                <s-link command="--show" commandFor={`${ids}-end-message`}>
+                  Seller’s message
+                </s-link>
+              </>
+            ) : null}
+          </s-paragraph>
+        ) : null}
+        {/* At the bottom: Activities log and Version history at the left, its actions at the right. */}
+        {endAsked || canAskChanges || canAskCancel || versionWaits ? (
+          <CardActions logId={logId} historyId={historyId}>
+            {endAsked ? (
+              <>
+                <s-button command="--show" commandFor={`${ids}-end-decline`} disabled={!!sending}>
+                  Decline
+                </s-button>
+                <s-button variant="primary" command="--show" commandFor={`${ids}-end-approve`} disabled={!!sending}>
+                  Approve ending
+                </s-button>
+              </>
+            ) : awaiting ? (
+              <s-button command="--show" commandFor={`${ids}-changes`} disabled={!!sending}>
+                Request more changes
+              </s-button>
+            ) : canAskChanges || canAskCancel ? (
+              <s-button commandFor={`${ids}-requests`} disabled={!!sending}>
+                Request adjustment
+              </s-button>
+            ) : (
+              <s-button disabled>Request adjustment</s-button>
+            )}
+          </CardActions>
+        ) : (
+          <CardLinks logId={logId} historyId={historyId} />
+        )}
+      </s-stack>
+      {!awaiting && (canAskChanges || canAskCancel) ? (
+        <s-menu id={`${ids}-requests`} accessibilityLabel="Contract requests">
+          {canAskChanges ? (
+            <s-button command="--show" commandFor={`${ids}-changes`}>
+              Request changes
+            </s-button>
+          ) : null}
+          {canAskCancel ? (
+            <s-button tone="critical" command="--show" commandFor={`${ids}-cancel`}>
+              Request cancellation
+            </s-button>
+          ) : null}
+        </s-menu>
+      ) : null}
+      {/* Kept while they close after sending (their buttons are gone by then). */}
+      {contract.approval ? (
+        <>
+          <MessageModal
+            id={`${ids}-changes`}
+            modalRef={changesModal}
+            heading={`${awaiting ? 'Request more changes' : 'Request changes'} · ${contract.number}`}
+            label="What should change?"
+            value={message}
+            setValue={setMessage}
+            error={error}
+            sending={sending}
+            kind="changes"
+            onSend={() => send('changes', message.trim())}
+          />
+          <MessageModal
+            id={`${ids}-cancel`}
+            modalRef={cancelModal}
+            heading={`Request cancellation · ${contract.number}`}
+            label="Why do you want to cancel it?"
+            value={reason}
+            setValue={setReason}
+            error={error}
+            sending={sending}
+            kind="cancel"
+            critical
+            onSend={() => send('cancel', reason.trim())}
+          />
+        </>
+      ) : null}
+      {endAsked || sending === 'end-approve' || sending === 'end-decline' ? (
+        <>
+          {endAsked?.message ? <SellerMessage id={`${ids}-end-message`} number={contract.number} at={endAsked.at} message={endAsked.message} /> : null}
+          <s-modal ref={endApproveModal} id={`${ids}-end-approve`} heading={`Approve ending ${contract.number}?`}>
+            <s-stack direction="block" gap="base">
+              {error?.kind === 'end-approve' ? <s-banner tone="critical">{error.text}</s-banner> : null}
+              <s-text>Its prices and order limits stop applying right away.</s-text>
+            </s-stack>
+            <s-button slot="primary-action" variant="primary" loading={sending === 'end-approve'} disabled={!!sending} onClick={() => send('end-approve', '', endAsked?.time)}>
+              Approve ending
+            </s-button>
+            <s-button slot="secondary-actions" command="--hide" commandFor={`${ids}-end-approve`}>
+              Cancel
+            </s-button>
+          </s-modal>
+          <MessageModal
+            id={`${ids}-end-decline`}
+            modalRef={endDeclineModal}
+            heading={`Decline ending ${contract.number}?`}
+            note="The contract stays in force."
+            label="Message to the seller (optional)"
+            value={why}
+            setValue={setWhy}
+            error={error}
+            sending={sending}
+            kind="end-decline"
+            action="Decline"
+            required={false}
+            onSend={() => send('end-decline', why.trim(), endAsked?.time)}
+          />
+        </>
+      ) : null}
+      {contract.history?.length ? <ContractHistory id={`${ids}-history`} contract={contract} /> : null}
+      {contract.sellerMessage ? <SellerMessage id={`${ids}-seller-message`} number={contract.number} at={contract.sellerMessage.at} message={contract.sellerMessage.message} /> : null}
+      {contract.activities?.length ? <ActivityLog id={`${ids}-activities`} number={contract.number} activities={contract.activities} /> : null}
+      </>
+      )}
+    </ContractPart>
+  );
+}
+
+// A contract that hasn't started at the location, on its own card under the Contract
+// card, laid out as it: its name and badge, its number, its dates,
+// then its pricing beside its order limits, and its actions at the bottom. As the
+// prototype's storefront NotStartedCard:
+//   Upcoming contract (Scheduled, `proposal` false): it's agreed and starts on its date.
+//     What the buyer pays once it starts: Base pricing's View details → Preview prices. One that needs their
+//     approval can be asked, under Request adjustment, to change (Request changes) or to
+//     cancel (Request cancellation, with why). Asked to change, it stays Scheduled, with
+//     "Change request awaiting review" beside it until the seller answers. Not while a
+//     new version waits for them (`newVersion`, on its own card): Request adjustment is
+//     disabled ("Version 2 is waiting for your answer").
+//   Contract proposal (Awaiting your approval): the seller sent it for the buyer to approve. They
+//     answer it — Approve, or Decline: Send me a revised offer
+//     (a request for changes, saying what should change) or I don't want this contract
+//     (a request to cancel it, saying why: the seller cancels it or declines it) — for
+//     the version they see. Asked for a revised offer: waiting for the seller, said so, and Request
+//     more changes, until the seller answers. Approved, it's activated straight away (Scheduled, or Active
+//     when it starts today): `onApproved` loads the portal again, so it moves to that
+//     card. Sent again after they asked for a revised offer, What changed compares it
+//     with the offer before (`changed`, `changedSince`).
+//     A new version of a contract they approved (`update`) is approved or declined —
+//     Decline with a message to the seller if they want:
+//     it closes and they keep the version they approved (`running`: in force; else it
+//     still starts on its date).
+// From the backend (api/customer/portal.js notStartedContracts). `onAnswered`: after any
+// other answer. `ids`: its modals' ids, unique on the page. `onContractCard`: shown on
+// the Contract card — no What changed or dates (the card shows them).
+function UpcomingContract({contract, ids: given = null, locationId, locationName, proposal = false, onApproved, onAnswered, open = false, bare = false, onContractCard = false, waiting = null}) {
+  const ids = given || (proposal ? 'proposal' : 'upcoming');
+  // A new version of it waiting for them (`waiting`): picked in its Version dropdown —
+  // shown first — or the version they approved. One card per contract.
+  const [shown, setShown] = useState('new');
+  const {response, setResponse, declined, setDeclined} = useStanding(contract);
+  // The seller asked to cancel this Upcoming contract (`endAsked`, as an Active one's
+  // request to end it): "Cancellation requested by seller", with their
+  // reason, until they answer — Approve cancellation (it won't start) or Decline (with
+  // why, if they want; it still starts on its date). Meanwhile no requests.
+  const [endAsked, setEndAsked] = useState(!proposal && contract.endAsked ? contract.endAsked : null);
+  useEffect(() => setEndAsked(!proposal && contract.endAsked ? contract.endAsked : null), [contract.endAsked]);
+  const versionWaits = !proposal && !!contract.approval && !!contract.newVersion && !endAsked;
+  // A proposal — a new contract, or a new version of one they approved (`update`) — is
+  // approved or declined (its two buttons). A new contract's
+  // Decline asks for a revised offer (sent as a request for changes, saying what should
+  // change) or to cancel it (they don't want it, saying why: the seller cancels it or
+  // declines their request); a new version's keeps the one they approved.
+  const versionCard = proposal && !!contract.update;
+  // A proposal's request for changes (the revised offer they asked for), or an Upcoming
+  // contract they approved: they can ask for changes.
+  const changeable = proposal || (!!contract.approval && !versionWaits && !endAsked);
+  // Their request for changes is with the seller: no Approve on a proposal; either way
+  // its status stays, the request noted beside it.
+  const awaiting = changeable && response?.kind === 'changes' && !declined;
+  // On a new contract, they can add more to it meanwhile (Request more changes).
+  const canAddChanges = proposal && !versionCard && awaiting;
+  // They asked to cancel it: Cancellation requested, and no Approve, until the seller
+  // rejects it. Cancelled by the seller, it leaves the B2B Portal.
+  const cancelRequested = response?.kind === 'cancel' && !declined;
+  // An Upcoming contract they approved (not a proposal: that one's declined).
+  const canCancel = !proposal && !!contract.approval && !cancelRequested && !versionWaits && !endAsked;
+  const canAskChanges = !proposal && changeable && !cancelRequested;
+  const canAskCancel = canCancel && !awaiting;
+  // Answering a proposal: Approve, or Decline it (not once declined: it closes).
+  const answerable = proposal && response?.kind !== 'approve' && response?.kind !== 'decline' && !awaiting && !cancelRequested;
+  // Every answer they sent on it, newest first (its Activities log).
+  const [activities, setActivities] = useState(contract.activities || []);
+  useEffect(() => setActivities(contract.activities || []), [contract.activities]);
+  const logId = activities.length ? `${ids}-activities` : null;
+  const [message, setMessage] = useState('');
+  const [reason, setReason] = useState(''); // why they want to cancel it
+  const [note, setNote] = useState(''); // their message to the seller when they decline a new version
+  const [choice, setChoice] = useState(''); // a new contract declined: 'revise' (a revised offer) or 'end' (they don't want it: the seller cancels it)
+  const [why, setWhy] = useState(''); // why they decline cancelling it (the seller asked)
+  const changesModal = useRef(null);
+  const cancelModal = useRef(null);
+  const declineModal = useRef(null);
+  const endApproveModal = useRef(null);
+  const endDeclineModal = useRef(null);
+  const {send, sending, error} = useAnswer(locationId, contract, (kind, sent) => {
+    if (kind === 'end-approve' || kind === 'end-decline') {
+      setEndAsked(null);
+      setWhy('');
+      (kind === 'end-approve' ? endApproveModal : endDeclineModal).current?.hideOverlay?.();
+      onAnswered?.();
+      return;
+    }
+    setResponse(sent);
+    setDeclined(null);
+    // Their new answer joins the log on top.
+    setActivities((list) => [{...sent, version: contract.version, status: kind === 'approve' || kind === 'decline' ? null : 'Awaiting review', reply: null}, ...list]);
+    setMessage('');
+    setReason('');
+    setNote('');
+    setChoice('');
+    // A new contract's Decline sends a request for changes (a revised offer) or to cancel it
+    // from its own modal; more changes after it, from Request more changes'.
+    ({changes: proposal && !canAddChanges ? declineModal : changesModal, cancel: proposal ? declineModal : cancelModal, decline: declineModal})[kind]?.current?.hideOverlay?.();
+    // Approved, it's been activated: it moves to its Upcoming contract or Contract card.
+    if (kind === 'approve') onApproved?.();
+    else onAnswered?.();
+  });
+  // Its number is in the header.
   const facts = [
-    {label: 'Number', value: contract.number},
-    {label: 'Version', value: String(contract.version)},
     {label: 'Start date', value: contract.start || '—'},
     {label: 'End date', value: contract.end || 'No end date'},
   ];
-  const both = contract.pricing.length > 0 && contract.limits.length > 0;
-  // An order limit's line in full (its View details), found by its line.
-  const limitDetail = (t) => (contract.limitDetails || []).find((d) => d.text === t && d.rows.length);
-  const box = (label, rows) => (
-    <s-stack direction="block" gap="small-200">
-      <s-text color="subdued">{label}</s-text>
-      <s-box border="base" borderRadius="base" padding="base">
-        <s-stack direction="block" gap="base">
-          {rows.map((r, i) => (
-            <s-stack key={r.key} direction="block" gap="base">
-              {i ? <s-divider /> : null}
-              {r.content}
-            </s-stack>
-          ))}
-        </s-stack>
-      </s-box>
-    </s-stack>
-  );
-  return (
-    <s-section>
+  const body = (
+    <>
       <s-stack direction="block" gap="base">
-        <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
-          <s-stack direction="inline" gap="base" alignItems="center">
-            <s-heading>{proposal ? 'Contract proposal' : 'Upcoming contract'}</s-heading>
-            {/* Once they ask for changes, that's where it stands until the seller answers:
-                Request rejected if they declined it, until the buyer answers again. Once
-                they ask to cancel it, Cancellation requested. */}
-            <s-badge>
-              {cancelRequested
-                ? 'Cancellation requested'
-                : !proposal
-                  ? 'Scheduled'
-                  : awaiting
-                    ? 'Awaiting review'
-                    : declined
-                      ? 'Request rejected'
-                      : 'Proposed'}
-            </s-badge>
+        {/* The seller declined their request: a box on top, which they can close, with a link to their reply. */}
+        {contract.sellerMessage?.kind?.startsWith('declined') ? <DeclinedBanner number={contract.number} m={contract.sellerMessage} messageId={`${ids}-seller-message`} /> : null}
+        {contract.changed && !onContractCard ? (
+          <s-stack direction="inline" justifyContent="end">
+            <s-link command="--show" commandFor={`${ids}-version-changes`}>
+              What changed
+            </s-link>
           </s-stack>
-          <s-stack direction="inline" gap="small-200">
-            {!proposal ? (
-              <s-button command="--show" commandFor="upcoming-prices">
-                Preview prices
-              </s-button>
-            ) : null}
-            {proposal ? (
-              <s-button command="--show" commandFor="proposal-changes" disabled={!!sending}>
-                Request changes
-              </s-button>
-            ) : null}
-            {canCancel ? (
-              <s-button tone="critical" command="--show" commandFor={`${ids}-cancel`} disabled={!!sending}>
-                Request cancellation
-              </s-button>
-            ) : null}
-            {proposal && response?.kind !== 'approve' && !awaiting && !cancelRequested ? (
-              <s-button variant="primary" loading={sending === 'approve'} disabled={!!sending} onClick={() => send('approve')}>
-                Approve
-              </s-button>
-            ) : null}
-          </s-stack>
-        </s-grid>
-        <ContractName name={contract.name} logId={activities.length ? `${ids}-activities` : null} />
-        {error?.kind === 'approve' ? <s-banner tone="critical">{error.text}</s-banner> : null}
+        ) : null}
         <s-query-container>
           <s-stack direction="block" gap="base">
-            <s-grid gridTemplateColumns="@container (inline-size > 560px) 1fr 1fr 1fr 1fr, 1fr 1fr" gap="base">
-              {facts.map((f) => (
-                <s-stack key={f.label} direction="block" gap="small-300">
-                  <s-text color="subdued">{f.label}</s-text>
-                  <s-text type="strong">{f.value}</s-text>
-                </s-stack>
-              ))}
-            </s-grid>
-            {contract.pricing.length || contract.limits.length ? (
-              <s-grid gridTemplateColumns={both ? '@container (inline-size > 640px) 1fr 1fr, 1fr' : '1fr'} gap="base">
-                {contract.pricing.length
-                  ? box(
-                      'Pricing',
-                      contract.pricing.map((p) => ({
-                        key: p,
-                        content: (
-                          <s-stack direction="block" gap="small-300">
-                            <s-text type="strong">{p}</s-text>
-                            {contract.rules?.[p] ? <s-text color="subdued">{contract.rules[p]}</s-text> : null}
-                          </s-stack>
-                        ),
-                      })),
-                    )
-                  : null}
-                {contract.limits.length
-                  ? box(
-                      'Order limits',
-                      contract.limits.map((t, i) => ({
-                        key: t,
-                        content: (
-                          <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
-                            <s-text>{t}</s-text>
-                            {limitDetail(t) ? (
-                              <s-link command="--show" commandFor={`${ids}-limit-${i}`}>
-                                View details
-                              </s-link>
-                            ) : (
-                              <s-box />
-                            )}
-                          </s-grid>
-                        ),
-                      })),
-                    )
-                  : null}
-              </s-grid>
-            ) : null}
+            {onContractCard ? null : <ContractFacts id={`${ids}-locations`} where={contract.appliedLocations} dates={facts} />}
+            {/* Pricing and Order limits, as the Contract card's. */}
+            <TermBoxes terms={contract} ids={ids} number={contract.number} />
           </s-stack>
         </s-query-container>
+        {canAddChanges || (cancelRequested && !endAsked && !versionWaits) ? <s-text color="subdued">Waiting for the seller to reply to your request.</s-text> : null}
+        {!proposal && awaiting ? <s-text color="subdued">{`The version you approved still starts on ${contract.start || 'its start date'}.`}</s-text> : null}
+        {versionWaits ? <s-text color="subdued">{`Version ${contract.newVersion} is waiting for your answer.`}</s-text> : null}
+        {/* The seller's message sent with it (not a decline: that's the box on top), said so, opened on its own. */}
+        {contract.sellerMessage?.kind === 'sent' && !endAsked ? (
+          <s-paragraph color="subdued">
+            {`The seller sent a message with this version on ${contract.sellerMessage.at}. `}
+            <s-link command="--show" commandFor={`${ids}-seller-message`}>
+              Seller’s message
+            </s-link>
+          </s-paragraph>
+        ) : null}
+        {endAsked ? (
+          <s-paragraph color="subdued">
+            {`The seller asked to cancel this contract on ${endAsked.at}. It still starts on ${contract.start || 'its start date'} unless you approve.`}
+            {/* Their reason, in its own modal. */}
+            {endAsked.message ? (
+              <>
+                {' '}
+                <s-link command="--show" commandFor={`${ids}-end-message`}>
+                  Seller’s message
+                </s-link>
+              </>
+            ) : null}
+          </s-paragraph>
+        ) : null}
+        {/* At the bottom, under what they answer: Activities log at the left, its actions at
+            the right. */}
+        {error?.kind === 'approve' ? <s-banner tone="critical">{error.text}</s-banner> : null}
+        <CardActions logId={logId}>
+          {endAsked ? (
+            <>
+              <s-button command="--show" commandFor={`${ids}-end-decline`} disabled={!!sending}>
+                Decline
+              </s-button>
+              <s-button variant="primary" command="--show" commandFor={`${ids}-end-approve`} disabled={!!sending}>
+                Approve cancellation
+              </s-button>
+            </>
+          ) : null}
+          {/* Request changes and Request cancellation in one menu (s-menu, below); once they
+              asked for changes, only more of them. */}
+          {awaiting ? null : canAskChanges || canAskCancel ? (
+            <s-button commandFor={`${ids}-requests`} disabled={!!sending}>
+              Request adjustment
+            </s-button>
+          ) : versionWaits ? (
+            <s-button disabled>Request adjustment</s-button>
+          ) : null}
+          {awaiting && !versionCard ? (
+            <s-button command="--show" commandFor={`${ids}-changes`} disabled={!!sending}>
+              Request more changes
+            </s-button>
+          ) : null}
+          {answerable ? (
+            <s-button command="--show" commandFor={`${ids}-decline`} disabled={!!sending}>
+              Decline
+            </s-button>
+          ) : null}
+          {answerable ? (
+            <s-button variant="primary" loading={sending === 'approve'} disabled={!!sending} onClick={() => send('approve')}>
+              Approve
+            </s-button>
+          ) : null}
+        </CardActions>
       </s-stack>
-      {!proposal ? <ContractPrices id="upcoming-prices" contract={contract} locationName={locationName} /> : null}
-      {contract.limits.map((t, i) => (limitDetail(t) ? <LimitDetails key={t} id={`${ids}-limit-${i}`} detail={limitDetail(t)} /> : null))}
-      {proposal ? (
-        <s-modal ref={changesModal} id="proposal-changes" heading={`Request changes · ${contract.number}`}>
+      {!awaiting && (canAskChanges || canAskCancel) ? (
+        <s-menu id={`${ids}-requests`} accessibilityLabel="Upcoming contract requests">
+          {canAskChanges ? (
+            <s-button command="--show" commandFor={`${ids}-changes`}>
+              Request changes
+            </s-button>
+          ) : null}
+          {canAskCancel ? (
+            <s-button tone="critical" command="--show" commandFor={`${ids}-cancel`}>
+              Request cancellation
+            </s-button>
+          ) : null}
+        </s-menu>
+      ) : null}
+      {/* Kept while they close after sending (their buttons are gone by then). */}
+      {canAddChanges || (!proposal && changeable) ? (
+        <MessageModal
+          id={`${ids}-changes`}
+          modalRef={changesModal}
+          heading={`${awaiting ? 'Request more changes' : 'Request changes'} · ${contract.number}`}
+          label="What should change?"
+          value={message}
+          setValue={setMessage}
+          error={error}
+          sending={sending}
+          kind="changes"
+          onSend={() => send('changes', message.trim())}
+        />
+      ) : null}
+      {!proposal && contract.approval ? (
+        <MessageModal
+          id={`${ids}-cancel`}
+          modalRef={cancelModal}
+          heading={`Request cancellation · ${contract.number}`}
+          label="Why do you want to cancel it?"
+          value={reason}
+          setValue={setReason}
+          error={error}
+          sending={sending}
+          kind="cancel"
+          critical
+          onSend={() => send('cancel', reason.trim())}
+        />
+      ) : null}
+      {/* A new contract declined: for a revised offer (what should change), or not wanted (why: the seller cancels it). */}
+      {proposal && !versionCard ? (
+        <s-modal ref={declineModal} id={`${ids}-decline`} heading={`Decline ${contract.number}?`}>
           <s-stack direction="block" gap="base">
-            {error?.kind === 'changes' ? <s-banner tone="critical">{error.text}</s-banner> : null}
-            <s-text-area label="What should change?" value={message} rows={4} onInput={(e) => setMessage(e.target.value)} />
+            {error?.kind === 'changes' || error?.kind === 'cancel' ? <s-banner tone="critical">{error.text}</s-banner> : null}
+            <s-choice-list
+              label="Why do you decline it?"
+              labelAccessibilityVisibility="exclusive"
+              name={`${ids}-decline-choice`}
+              values={choice ? [choice] : []}
+              onChange={(e) => setChoice(/** @type {any} */ (e.currentTarget).values?.[0] || '')}
+            >
+              <s-choice value="revise">
+                Send me a revised offer
+                <s-text slot="details">The seller can update it and send it again.</s-text>
+              </s-choice>
+              <s-choice value="end">
+                I don’t want this contract
+                <s-text slot="details">The seller cancels it once they agree.</s-text>
+              </s-choice>
+            </s-choice-list>
+            <s-text-area
+              label={choice === 'end' ? 'Why don’t you want it?' : 'What should the seller change?'}
+              value={note}
+              rows={3}
+              onInput={(e) => setNote(e.target.value)}
+            />
           </s-stack>
-          <s-button slot="primary-action" variant="primary" loading={sending === 'changes'} disabled={!message.trim() || !!sending} onClick={() => send('changes')}>
-            Send
+          <s-button
+            slot="primary-action"
+            variant="primary"
+            loading={sending === 'changes' || sending === 'cancel'}
+            disabled={!choice || !note.trim() || !!sending}
+            onClick={() => send(choice === 'revise' ? 'changes' : 'cancel', note.trim())}
+          >
+            Decline
           </s-button>
-          <s-button slot="secondary-actions" command="--hide" commandFor="proposal-changes">
+          <s-button slot="secondary-actions" command="--hide" commandFor={`${ids}-decline`}>
             Cancel
           </s-button>
         </s-modal>
       ) : null}
-      {/* Kept while it closes after sending (its button is gone by then). */}
-      {proposal || contract.approval ? (
-        <s-modal ref={cancelModal} id={`${ids}-cancel`} heading={`Request cancellation · ${contract.number}`}>
-          <s-stack direction="block" gap="base">
-            {error?.kind === 'cancel' ? <s-banner tone="critical">{error.text}</s-banner> : null}
-            <s-text-area label="Why do you want to cancel it?" value={reason} rows={4} onInput={(e) => setReason(e.target.value)} />
-          </s-stack>
-          <s-button slot="primary-action" variant="primary" tone="critical" loading={sending === 'cancel'} disabled={!reason.trim() || !!sending} onClick={() => send('cancel')}>
-            Send
-          </s-button>
-          <s-button slot="secondary-actions" command="--hide" commandFor={`${ids}-cancel`}>
-            Close
-          </s-button>
-        </s-modal>
+      {versionCard ? (
+        <MessageModal
+          id={`${ids}-decline`}
+          modalRef={declineModal}
+          heading={`Decline version ${contract.version} · ${contract.number}?`}
+          note={`You keep version ${contract.inForce || contract.version - 1}, the one you approved: ${contract.running ? 'it stays in force' : 'it still starts on its date'}. The seller sees your message.`}
+          label="Message to the seller (optional)"
+          value={note}
+          setValue={setNote}
+          error={error}
+          sending={sending}
+          kind="decline"
+          action="Decline"
+          required={false}
+          onSend={() => send('decline', note.trim())}
+        />
       ) : null}
+      {endAsked || sending === 'end-approve' || sending === 'end-decline' ? (
+        <>
+          {endAsked?.message ? <SellerMessage id={`${ids}-end-message`} number={contract.number} at={endAsked.at} message={endAsked.message} /> : null}
+          <s-modal ref={endApproveModal} id={`${ids}-end-approve`} heading={`Approve cancelling ${contract.number}?`}>
+            <s-stack direction="block" gap="base">
+              {error?.kind === 'end-approve' ? <s-banner tone="critical">{error.text}</s-banner> : null}
+              <s-text>It won’t start, and none of its prices or order limits will apply.</s-text>
+            </s-stack>
+            <s-button slot="primary-action" variant="primary" loading={sending === 'end-approve'} disabled={!!sending} onClick={() => send('end-approve', '', endAsked?.time)}>
+              Approve cancellation
+            </s-button>
+            <s-button slot="secondary-actions" command="--hide" commandFor={`${ids}-end-approve`}>
+              Cancel
+            </s-button>
+          </s-modal>
+          <MessageModal
+            id={`${ids}-end-decline`}
+            modalRef={endDeclineModal}
+            heading={`Decline cancelling ${contract.number}?`}
+            note={`It still starts on ${contract.start || 'its start date'}.`}
+            label="Message to the seller (optional)"
+            value={why}
+            setValue={setWhy}
+            error={error}
+            sending={sending}
+            kind="end-decline"
+            action="Decline"
+            required={false}
+            onSend={() => send('end-decline', why.trim(), endAsked?.time)}
+          />
+        </>
+      ) : null}
+      {contract.sellerMessage ? <SellerMessage id={`${ids}-seller-message`} number={contract.number} at={contract.sellerMessage.at} message={contract.sellerMessage.message} /> : null}
       {activities.length ? <ActivityLog id={`${ids}-activities`} number={contract.number} activities={activities} /> : null}
-    </s-section>
+      {/* A new version: what it changes against the version they approved. A contract
+          proposal sent again (a revised offer): against the offer before it. */}
+      {contract.changed && !onContractCard ? <ChangesModal id={`${ids}-version-changes`} contract={contract} versionCard={versionCard} /> : null}
+    </>
+  );
+  // Inside its contract's card (a new version picked there): its content alone.
+  if (bare) return body;
+  return (
+    <ContractPart
+      // Its name, as the Contract card's; its badge says where it stands (Awaiting your approval, Scheduled).
+      // A new contract sent for their approval says so after its name ("2027 · Contract proposal").
+      title={contract.name || (proposal ? 'Contract proposal' : 'Upcoming contract')}
+      suffix={proposal && !versionCard && contract.name ? 'Contract proposal' : null}
+      tipId={`${ids}-title`}
+      // Scheduled stays whatever they asked; a proposal is Awaiting your approval while it's
+      // theirs to answer, not once they answered it. Their request is the tag beside it, in
+      // the same words as on an Active one — and on a proposal, the seller's decline of it
+      // (they answer it again).
+      status={proposal ? (answerable ? 'Awaiting your approval' : null) : 'Scheduled'}
+      tag={
+        waiting
+          ? `Version ${waiting.version} waiting for your approval`
+          : endAsked
+          ? 'Cancellation requested by seller'
+          : cancelRequested
+            ? 'Cancellation request awaiting review'
+            : awaiting
+              ? 'Change request awaiting review'
+              : proposal && declined
+                ? response?.kind === 'cancel'
+                  ? 'Cancellation request declined'
+                  : 'Change request declined'
+                : null
+      }
+      meta={contract.number}
+      open={open}
+    >
+      {waiting ? (
+        <s-stack direction="inline" justifyContent="end">
+          <VersionPicker id={`${ids}-version`} current={contract} waiting={waiting} shown={shown} onChange={setShown} />
+        </s-stack>
+      ) : null}
+      {waiting && shown === 'new' ? (
+        <UpcomingContract
+          bare
+          proposal
+          contract={waiting}
+          ids={`${ids}-v${waiting.version}`}
+          locationId={locationId}
+          locationName={locationName}
+          onApproved={onApproved || onAnswered}
+          onAnswered={onAnswered}
+        />
+      ) : (
+        body
+      )}
+    </ContractPart>
   );
 }
 
-// A contract card's name line: the contract's name and, once its buyers answered it,
-// Activities log as a link at the right of it (`logId`: the log's modal).
-function ContractName({name, logId}) {
-  if (!logId) return <s-text color="subdued">{name}</s-text>;
+// A contract card's links: Activities log and Version history (the ids of their modals).
+function CardLinks({logId = null, historyId = null}) {
+  if (!logId && !historyId) return null;
   return (
-    <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
-      <s-text color="subdued">{name}</s-text>
-      <s-link command="--show" commandFor={logId}>
-        Activities log
-      </s-link>
-    </s-grid>
+    <s-stack direction="inline" gap="base">
+      {logId ? (
+        <s-link command="--show" commandFor={logId}>
+          Activities log
+        </s-link>
+      ) : null}
+      {historyId ? (
+        <s-link command="--show" commandFor={historyId}>
+          Version history
+        </s-link>
+      ) : null}
+    </s-stack>
+  );
+}
+
+// A contract card's bottom row: its actions at the right and, given them, its links at
+// the left.
+function CardActions({logId = null, historyId = null, children}) {
+  const actions = (
+    <s-stack direction="inline" justifyContent="end" gap="small-200">
+      {children}
+    </s-stack>
+  );
+  if (!logId && !historyId) return actions;
+  return (
+    <s-stack direction="inline" justifyContent="space-between" alignItems="center" gap="base">
+      <CardLinks logId={logId} historyId={historyId} />
+      {actions}
+    </s-stack>
+  );
+}
+
+// What changed, in its modal: a new version (`versionCard`) against the one they
+// approved, or a contract proposal sent again against the offer before it.
+function ChangesModal({id, contract, versionCard = false}) {
+  return (
+    <s-modal
+      id={id}
+      heading={versionCard ? `What changed in version ${contract.version} · ${contract.number}` : `What changed · ${contract.number}`}
+      size="large"
+    >
+      <s-stack direction="block" gap="base">
+        <s-text color="subdued">
+          {versionCard ? `Compared with version ${contract.inForce || contract.version - 1}, the one you approved.` : `Compared with the offer sent on ${contract.changedSince}.`}
+        </s-text>
+        <VersionChanged changed={contract.changed} />
+      </s-stack>
+      <s-button slot="secondary-actions" command="--hide" commandFor={id}>
+        Close
+      </s-button>
+    </s-modal>
   );
 }
 
 // What each answer reads as in the Activities log.
-const ACTIVITY_TITLE = {approve: 'Approved', changes: 'Changes requested', cancel: 'Cancellation requested'};
+// `updated`: the seller changed it before activating it (no new version; its note says what).
+// `decline`: they declined a new version; `version-withdrawn`: the seller withdrew one
+// before they answered it. `end-*`: the seller's request to end it (its note: why) and
+// their answer. `*-declined`: the seller declined their request (withDeclines).
+const ACTIVITY_TITLE = {
+  approve: 'Approved',
+  changes: 'Changes requested',
+  cancel: 'Cancellation requested',
+  'changes-declined': 'Change request declined',
+  'cancel-declined': 'Cancellation request declined',
+  updated: 'Updated by seller',
+  decline: 'Declined',
+  'version-withdrawn': 'Withdrawn by seller',
+  'end-request': 'End requested by seller',
+  'end-approve': 'Ending approved',
+  'end-decline': 'Ending declined',
+  'end-withdrawn': 'End request withdrawn',
+  'end-lapsed': 'Request lapsed',
+};
+// The same for the seller's request to cancel one that hadn't started (`cancel`).
+const CANCEL_ASK_TITLE = {
+  'end-request': 'Cancellation requested by seller',
+  'end-approve': 'Cancellation approved',
+  'end-decline': 'Cancellation declined',
+  'end-withdrawn': 'Cancellation request withdrawn',
+  'end-lapsed': 'Cancellation request lapsed: it started',
+};
+const titleOf = (a) => (a.cancel && CANCEL_ASK_TITLE[a.kind]) || ACTIVITY_TITLE[a.kind] || 'Request';
+// A request opens on its own screen — and a decline, theirs or the seller's, with its message.
+const opensOwn = (a) => a.kind === 'changes' || a.kind === 'cancel' || ((a.seller || a.kind === 'end-decline' || a.kind === 'decline') && !!a.message);
+// The log (newest first) with the seller's decline of a request on its own line (`seller`),
+// just after the request: nothing else is answered until then. Requests for changes sent
+// one after another are declined together, with one reply: one line, after the last.
+const declinedTogether = (a, next) =>
+  a.kind === 'changes' && next?.kind === 'changes' && next.status === 'Declined' && next.reply?.at === a.reply.at && next.reply?.message === a.reply.message;
+const withDeclines = (activities) =>
+  activities.flatMap((a, i) =>
+    a.status === 'Declined' && a.reply && !declinedTogether(a, activities[i - 1])
+      ? [{kind: `${a.kind}-declined`, seller: true, version: a.version, at: a.reply.at, message: a.reply.message}, a]
+      : [a],
+  );
 
-// A contract's Activities log (its link beside the name on the Contract proposal,
-// Upcoming contract and Contract cards): every answer its buyers sent, newest first —
-// Approved, Changes requested, Cancellation requested — with the version, who and the
-// date. A request opens (›) on its own screen: where it stands, its message and, when
+// A contract's Activities log (its link beside the name on the Contract proposal and
+// Upcoming contract cards; on the Contract card, beside Version history, or beside the
+// actions while a new version waits): every answer its buyers sent, newest first —
+// Approved, Changes requested, Cancellation requested — and the seller's decline of a
+// request (By seller), with the version, who and the date. A request opens (›) on its own
+// screen: where it stands, its message and, when
 // the seller declined it, their reply. One modal switching screens, as Version history
 // (a modal can't open another).
 // From the backend (api/customer/portal.js activitiesOf).
 function ActivityLog({id, number, activities}) {
   const [shown, setShown] = useState(null); // the activity open, by number
   // Numbered from the first one, so a new one doesn't renumber the rest.
-  const numbered = activities.map((a, i) => ({...a, n: activities.length - i}));
-  const q = numbered.find((a) => a.n === shown && a.kind !== 'approve');
+  const lines = withDeclines(activities);
+  const numbered = lines.map((a, i) => ({...a, n: lines.length - i}));
+  const q = numbered.find((a) => a.n === shown && opensOwn(a));
   return (
-    <s-modal id={id} heading={q ? `${ACTIVITY_TITLE[q.kind] || 'Request'} · ${number}` : `Activities log · ${number}`} onAfterHide={() => setShown(null)}>
+    <s-modal id={id} heading={q ? `${titleOf(q)} · ${number}` : `Activities log · ${number}`} onAfterHide={() => setShown(null)}>
       {q ? (
         <RequestScreen request={q} />
       ) : (
         <s-stack direction="block" gap="base">
           {numbered.map((a, i) => {
-            const opens = a.kind !== 'approve';
+            // A request opens on its own screen; an approval or a seller's change doesn't.
+            const opens = opensOwn(a);
             const row = (
               <s-grid gridTemplateColumns="minmax(0, 1fr) auto auto" gap="base" alignItems="center">
                 <s-stack direction="block" gap="small-300">
-                  <s-text type="strong">{ACTIVITY_TITLE[a.kind] || 'Request'}</s-text>
-                  <s-text color="subdued">{[a.version ? `Version ${a.version}` : null, a.mine ? 'By you' : a.by ? `By ${a.by}` : null].filter(Boolean).join(' · ')}</s-text>
+                  <s-text type="strong">{titleOf(a)}</s-text>
+                  <s-text color="subdued">
+                    {a.kind === 'updated' || a.kind === 'end-request'
+                      ? [a.version ? `Version ${a.version}` : null, a.note || 'Sent again'].filter(Boolean).join(' · ')
+                      : [a.version ? `Version ${a.version}` : null, a.seller ? 'By seller' : a.mine ? 'By you' : a.by ? `By ${a.by}` : null].filter(Boolean).join(' · ')}
+                  </s-text>
                 </s-stack>
                 {a.at ? <s-text color="subdued">{a.at}</s-text> : <s-box />}
                 {opens ? <s-icon type="chevron-right" /> : <s-box />}
@@ -555,7 +1435,7 @@ function ActivityLog({id, number, activities}) {
               <s-stack key={a.n} direction="block" gap="base">
                 {i ? <s-divider /> : null}
                 {opens ? (
-                  <s-clickable onClick={() => setShown(a.n)} accessibilityLabel={`Open ${(ACTIVITY_TITLE[a.kind] || 'request').toLowerCase()} from ${a.at || ''}`}>
+                  <s-clickable onClick={() => setShown(a.n)} accessibilityLabel={`Open ${titleOf(a).toLowerCase()} from ${a.at || ''}`}>
                     {row}
                   </s-clickable>
                 ) : (
@@ -581,13 +1461,15 @@ function ActivityLog({id, number, activities}) {
 // One request on its own screen: where it stands, their message (who sent it and
 // when) and the seller's reply when they declined it.
 function RequestScreen({request: q}) {
-  const from = q.mine ? 'Your message' : `Message from ${q.by || 'your team'}`;
+  const from = q.seller ? 'Seller’s reply' : q.mine ? 'Your message' : `Message from ${q.by || 'your team'}`;
   return (
     <s-stack direction="block" gap="base">
-      <s-stack direction="inline" gap="small-200" alignItems="center">
-        <s-text color="subdued">Status</s-text>
-        <s-badge>{q.status}</s-badge>
-      </s-stack>
+      {q.status ? (
+        <s-stack direction="inline" gap="small-200" alignItems="center">
+          <s-text color="subdued">Status</s-text>
+          <s-badge>{q.status}</s-badge>
+        </s-stack>
+      ) : null}
       <s-stack direction="block" gap="small-300">
         <s-text color="subdued">{q.at ? `${from} · ${q.at}` : from}</s-text>
         <s-text>{q.message}</s-text>
@@ -606,12 +1488,12 @@ function RequestScreen({request: q}) {
 // newest first — "Version 3", its note, how many changes, its date — each with a ›
 // that opens that version on its own screen: What changed and Configuration as tabs.
 // One modal switching screens, as a modal can't open another.
-function ContractHistory({contract}) {
+function ContractHistory({contract, id = 'contract-history'}) {
   const [shown, setShown] = useState(null); // the version open
   const v = contract.history.find((h) => h.version === shown && h.view);
   return (
     <s-modal
-      id="contract-history"
+      id={id}
       heading={v ? `${contract.number} · ${v.view.name}` : `Version history · ${contract.number}`}
       size="large"
       onAfterHide={() => setShown(null)}
@@ -629,7 +1511,7 @@ function ContractHistory({contract}) {
                   {h.note ? <s-text color="subdued">{h.note}</s-text> : null}
                   {n ? (
                     <s-text color="subdued" type="small">
-                      {`${n} change${n === 1 ? '' : 's'}`}
+                      {changesText(n)}
                     </s-text>
                   ) : null}
                 </s-stack>
@@ -657,7 +1539,7 @@ function ContractHistory({contract}) {
           Back to versions
         </s-button>
       ) : null}
-      <s-button slot="secondary-actions" command="--hide" commandFor="contract-history">
+      <s-button slot="secondary-actions" command="--hide" commandFor={id}>
         Close
       </s-button>
     </s-modal>
@@ -668,6 +1550,7 @@ function ContractHistory({contract}) {
 // and each line of a changed term (its rename alone counts one).
 const changeCount = (changed) =>
   changed ? changed.contract.length + changed.terms.reduce((n, t) => n + (t.change === 'Changed' ? Math.max(t.lines.length, 1) : 1), 0) : 0;
+const changesText = (n) => `${n} change${n === 1 ? '' : 's'}`;
 
 // One version on its own screen: What changed and Configuration as tabs.
 function VersionScreen({version}) {
@@ -940,13 +1823,9 @@ function TermSettings({sections}) {
   );
 }
 
-// An order limit in full (its View details on the contract card), as a table as a
-// pricing's: what each of its rules applies to — the product types, collections or
-// products by name, their kind under — and the limit ("Max 20 without review"); an
-// order limit's settings per order, week or month.
-function LimitDetails({id, detail}) {
+// A limit's rules as a table: what each applies to (its kind under) and the limit.
+function LimitTable({detail}) {
   return (
-    <s-modal id={id} heading={detail.name} size="large">
       <s-stack direction="block" gap="small-200">
         <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base">
           <s-text color="subdued">Applies to</s-text>
@@ -969,43 +1848,125 @@ function LimitDetails({id, detail}) {
           </s-stack>
         ))}
       </s-stack>
-      <s-button slot="secondary-actions" command="--hide" commandFor={id}>
-        Close
-      </s-button>
-    </s-modal>
   );
 }
 
-function PricingRules({id, name, details, prices}) {
-  const [showPrices, setShowPrices] = useState(false);
+// A pricing's rules as a table: what each covers and its price, then its own prices.
+function RulesTable({details}) {
   const table = [...details.rows, ...details.own.map((o) => ({on: o.title, adjust: o.adjust}))];
   return (
-    <s-modal id={id} heading={showPrices ? `Preview prices · ${name}` : name} size="large" onAfterHide={() => setShowPrices(false)}>
-      {showPrices ? (
-        <PriceList entries={prices} empty="This pricing covers no products." />
-      ) : (
-        <s-stack direction="block" gap="small-200">
+    <s-stack direction="block" gap="small-200">
+      <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base">
+        <s-text color="subdued">Applies to</s-text>
+        <s-text color="subdued">Price</s-text>
+      </s-grid>
+      {table.map((r, j) => (
+        <s-stack key={`${j}-${r.on}`} direction="block" gap="small-200">
+          <s-divider />
           <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base">
-            <s-text color="subdued">Applies to</s-text>
-            <s-text color="subdued">Price</s-text>
+            <s-text>{r.on}</s-text>
+            <s-text type="strong">{r.adjust}</s-text>
           </s-grid>
-          {table.map((r, j) => (
-            <s-stack key={`${j}-${r.on}`} direction="block" gap="small-200">
+        </s-stack>
+      ))}
+    </s-stack>
+  );
+}
+
+// A quantity pricing's rules in full, as the B2B app's version view words them
+// (backend termSettings): its products, its quantity ranges with their discount, and
+// the price the discount comes off — each a label over its lines.
+function SettingsTable({sections}) {
+  return (
+    <s-stack direction="block" gap="large">
+      {sections.map((s) => (
+        <s-stack key={s.label} direction="block" gap="small-200">
+          <s-text color="subdued">{s.label}</s-text>
+          {s.items.map((it, j) => (
+            <s-stack key={`${j}-${it.text}`} direction="block" gap="small-200">
               <s-divider />
               <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base">
-                <s-text>{r.on}</s-text>
-                <s-text type="strong">{r.adjust}</s-text>
+                <s-stack direction="block" gap="small-300">
+                  <s-text>{it.text}</s-text>
+                  {it.note ? <s-text color="subdued">{it.note}</s-text> : null}
+                </s-stack>
+                {it.value ? <s-text type="strong">{it.value}</s-text> : <s-box />}
               </s-grid>
             </s-stack>
           ))}
         </s-stack>
+      ))}
+    </s-stack>
+  );
+}
+
+// The contract's base or quantity pricings (the View details of its "Base pricing" or
+// "Quantity pricing" line), listed as the Activities log lists answers: each with its
+// rule, opening (›) its rules on their own screen. With `previews` (base pricing),
+// Preview prices: on the list, the final price of every product they price; on a
+// pricing, its own. One modal switching screens (a modal can't open another).
+function PricingList({id, title, number, names, contract, previews = false}) {
+  const [open, setOpen] = useState(null); // the pricing open, by its place in `names`
+  const [showPrices, setShowPrices] = useState(false);
+  const name = open == null ? null : names[open];
+  const details = name ? contract.details?.[name] : null;
+  const prices = previews ? (contract.prices || []).filter((e) => (name ? e.pricing === name : names.includes(e.pricing))) : [];
+  const close = () => {
+    setOpen(null);
+    setShowPrices(false);
+  };
+  return (
+    <s-modal
+      id={id}
+      heading={showPrices ? `Preview prices · ${name || title}` : name || (number ? `${title} · ${number}` : title)}
+      size={name || showPrices ? 'large' : undefined}
+      onAfterHide={close}
+    >
+      {showPrices ? (
+        <PriceList entries={prices} empty="This pricing covers no products." />
+      ) : name && details ? (
+        details.sections ? <SettingsTable sections={details.sections} /> : <RulesTable details={details} />
+      ) : !names.length ? (
+        <s-text color="subdued">{`No ${title.toLowerCase()}.`}</s-text>
+      ) : (
+        <s-stack direction="block" gap="base">
+          {names.map((p, i) => {
+            const opens = !!contract.details?.[p];
+            const row = (
+              <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="base" alignItems="center">
+                <s-stack direction="block" gap="small-300">
+                  <s-text type="strong">{p}</s-text>
+                  {contract.rules?.[p] ? <s-text color="subdued">{contract.rules[p]}</s-text> : null}
+                </s-stack>
+                {opens ? <s-icon type="chevron-right" /> : <s-box />}
+              </s-grid>
+            );
+            return (
+              <s-stack key={`${i}-${p}`} direction="block" gap="base">
+                {i ? <s-divider /> : null}
+                {opens ? (
+                  <s-clickable onClick={() => setOpen(i)} accessibilityLabel={`Open ${p}`}>
+                    {row}
+                  </s-clickable>
+                ) : (
+                  row
+                )}
+              </s-stack>
+            );
+          })}
+        </s-stack>
       )}
-      {/* Beside Close: Preview prices, or Back to rules from the price screen. */}
       {showPrices ? (
         <s-button slot="secondary-actions" onClick={() => setShowPrices(false)}>
-          Back to rules
+          {name ? 'Back to rules' : `Back to ${title.toLowerCase()}`}
         </s-button>
-      ) : prices.length ? (
+      ) : null}
+      {name && !showPrices ? (
+        <s-button slot="secondary-actions" onClick={close}>
+          {`Back to ${title.toLowerCase()}`}
+        </s-button>
+      ) : null}
+      {!showPrices && prices.length ? (
         <s-button slot="secondary-actions" onClick={() => setShowPrices(true)}>
           Preview prices
         </s-button>
@@ -1098,24 +2059,6 @@ function PriceList({entries, empty}) {
   );
 }
 
-// The Upcoming contract's Preview prices, for the buyer's location: what they'll pay
-// once it starts. From the backend (api/customer/portal.js upcomingContract).
-function ContractPrices({id, contract, locationName}) {
-  return (
-    <s-modal id={id} heading={`Preview prices · ${contract.number}`} size="large">
-      <s-stack direction="block" gap="base">
-        <s-paragraph color="subdued">
-          {`What you will pay${locationName ? ` at ${locationName}` : ''} for each product in this contract once it starts.`}
-        </s-paragraph>
-        <PriceList entries={contract.prices || []} empty="The contract’s pricing covers no products." />
-      </s-stack>
-      <s-button slot="secondary-actions" command="--hide" commandFor={id}>
-        Close
-      </s-button>
-    </s-modal>
-  );
-}
-
 // ── Orders ───────────────────────────────────────────────────────────────────
 // The buyer's orders at this location and their order requests — orders over their
 // limit sent to the seller for review — in one list, newest first, one card each
@@ -1201,13 +2144,16 @@ function PortalOrders({items, loading, locationName, hasRequests, onOpen}) {
                 {statuses.map((st) => viewButton(st, st, items.filter((it) => it.status === st).length))}
               </s-stack>
             ) : null}
-            <s-query-container>
-              <s-grid gridTemplateColumns="@container (inline-size > 600px) 1fr 1fr 1fr, 1fr" gap="base">
-                {shown.map((it) => (
-                  <OrderCard key={it.key} item={it} locationName={locationName} onOpen={() => open(it)} />
-                ))}
-              </s-grid>
-            </s-query-container>
+            {/* Scrolling inside the panel (about two rows of cards), not down the page. */}
+            <s-scroll-box maxBlockSize="900px">
+              <s-query-container>
+                <s-grid gridTemplateColumns="@container (inline-size > 600px) 1fr 1fr 1fr, 1fr" gap="base">
+                  {shown.map((it) => (
+                    <OrderCard key={it.key} item={it} locationName={locationName} onOpen={() => open(it)} />
+                  ))}
+                </s-grid>
+              </s-query-container>
+            </s-scroll-box>
           </s-stack>
         ) : null}
       </s-stack>
