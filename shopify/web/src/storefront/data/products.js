@@ -143,7 +143,7 @@ let seedContractsDb = null;
 const contractsSeedDb = () =>
   (seedContractsDb ||= stampContractLimits(syncContractDates(seedSnapshots(ownContractTerms(normalizeDb(dbSeed))))));
 export function contractsForSession(session) {
-  const none = { contract: null, upcoming: null, proposal: null, regular: null, past: [] };
+  const none = { contract: null, upcomings: [], proposals: [], regular: null, past: [] };
   if (!versionFlags().agreements || !atLocation(session)) return none;
   const published = publishedContracts();
   const cards =
@@ -153,32 +153,38 @@ export function contractsForSession(session) {
   // Business account's terms outside its contract (portalContracts.js regularCard).
   const regular = withoutOff(cards.regular || null);
   let contract = withAnswers(withoutOff(cards.contract), session);
-  let upcoming = withAnswers(cards.upcoming, session);
-  let proposal = withAnswers(cards.proposal, session);
+  // Every Scheduled one there, a card each (portalContracts.js `upcomings`; published
+  // before it, one: `upcoming`).
+  let upcomings = (cards.upcomings || (cards.upcoming ? [cards.upcoming] : [])).map((c) => withAnswers(c, session));
+  // Every one waiting for their approval there, a card each (portalContracts.js
+  // `proposals`; published before it, one: `proposal`).
+  let proposals = (cards.proposals || (cards.proposal ? [cards.proposal] : [])).map((p) => withAnswers(p, session));
   // A new version they declined here (Decline) closes, as the B2B app does it
   // (agreements.js activateApproved): the contract they approved has nothing waiting any
   // more, so its Request adjustment comes back.
-  const declinedVersion = new Set([proposal].filter((p) => p?.update && p.declinedHere).map((p) => p.number));
+  const declinedVersion = new Set(proposals.filter((p) => p?.update && p.declinedHere).map((p) => p.number));
   const settled = (c) => (c && declinedVersion.has(c.number) ? { ...c, newVersion: null } : c);
-  if (proposal?.update && declinedVersion.has(proposal.number)) proposal = null;
+  proposals = proposals.filter((p) => !(p.update && declinedVersion.has(p.number)));
   contract = settled(contract);
-  upcoming = settled(upcoming);
-  if (approvedHere(proposal)) {
-    if (proposal.startDate && proposal.startDate > TODAY) {
+  upcomings = upcomings.map(settled);
+  // Approved here: it goes on as the B2B app does it — each in turn.
+  proposals = proposals.filter((p) => {
+    if (!approvedHere(p)) return true;
+    if (p.startDate && p.startDate > TODAY) {
       // A Scheduled one's new version takes the place of the version they approved before.
-      if (!upcoming || upcoming.number === proposal.number || String(proposal.startDate) < String(upcoming.startDate)) upcoming = proposal;
-    } else contract = proposal;
-    proposal = null;
-  }
+      upcomings = [...upcomings.filter((u) => u.number !== p.number), p].sort((a, b) => String(a.startDate).localeCompare(String(b.startDate)));
+    } else contract = p;
+    return false;
+  });
   // Ending approved here: it ends, as the B2B app does it (agreements.js
   // activateApproved) — its version waiting for them goes with it.
   // A Scheduled one's cancellation approved here: it's cancelled the same way.
   // They approved it, so it stays — over (cards.past): Ended, or Cancelled before it started.
-  const endedHere = [contract, upcoming].filter((c) => c?.endApproved);
+  const endedHere = [contract, ...upcomings].filter((c) => c?.endApproved);
   const ended = new Set(endedHere.map((c) => c.number));
   if (contract && ended.has(contract.number)) contract = null;
-  if (upcoming && ended.has(upcoming.number)) upcoming = null;
-  if (proposal?.update && ended.has(proposal.number)) proposal = null;
+  upcomings = upcomings.filter((u) => !ended.has(u.number));
+  proposals = proposals.filter((p) => !(p.update && ended.has(p.number)));
   // Its contracts there that are over but stay (portalContracts.js `past`), read-only.
   const past = [
     ...endedHere.map((c) => ({ ...c, status: c.startDate && c.startDate > TODAY ? 'Cancelled' : 'Ended', closedOn: fmtDay(TODAY), endAsked: null, newVersion: null })),
@@ -186,7 +192,7 @@ export function contractsForSession(session) {
   ];
   // A Contract (or Upcoming contract) card the seller asked to end (or cancel) needs their answer ('end').
   const withEnd = (c) => (c ? { ...c, action: c.endAsked ? 'end' : null } : c);
-  return { contract: withEnd(contract), upcoming: withEnd(upcoming), proposal: proposal && withAction(proposal), regular, past };
+  return { contract: withEnd(contract), upcomings: upcomings.map(withEnd), proposals: proposals.map(withAction), regular, past };
 }
 // Approved here before the B2B app picked it up (on or before its start date): activated
 // as the B2B app does it (agreements.js activateApproved).
@@ -232,6 +238,7 @@ function withAnswers(card, session) {
     sentMessages: card.sentMessages || [],
     pending: card.pendingSentAt ? { sentAt: card.pendingSentAt } : null,
     sellerUpdates: card.sellerUpdates || [],
+    withdrawals: card.withdrawals || [],
     endRequests: card.endRequests || [],
     endResponses,
     newVersion: card.newVersion || null,
@@ -266,7 +273,8 @@ function withAnswers(card, session) {
     lastUpdate: [card.lastUpdate, ...sent.map((x) => x.time || x.at)].filter(Boolean).sort().pop() || '',
   };
 }
-// Approve, Request changes with what should change, or Request cancellation with why:
+// Approve, a request for changes with what should change, or to cancel it with why (a
+// proposal's Decline sends one of them), or Decline (a new version):
 // a buyer event for the contract's version, as the real portal sends it
 // (api/customer/contract-response). Or their answer to the seller's request to end it —
 // 'end-approve', or 'end-decline' with why — naming that request (`requestAt`).

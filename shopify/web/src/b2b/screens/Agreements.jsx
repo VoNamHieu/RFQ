@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useStore } from '../store.jsx';
-import { canCreateAgreement, agreementAppliesToLabel, agreementTermCount, agreementDatesLabel, expiringSoon, daysUntil, PAST_STATUSES, proposalState, PROPOSAL_LABEL, statusLabel, canDeleteAgreement, canEndAgreement, pendingNote } from '../agreements.js';
+import { canCreateAgreement, agreementAppliesToLabel, PAST_STATUSES, proposalState, PROPOSAL_LABEL, statusLabel, canDeleteAgreement, canEndAgreement, pendingNote } from '../agreements.js';
+import { contractGroups, partsOf, locationOf, statusCounts } from '../contractGroups.js';
 import { AgreementEditor } from '../components/AgreementEditor.jsx';
 import { ContractVersionModal } from '../components/ContractVersionModal.jsx';
 import { EndContractModal, DeleteContractModal } from '../components/ContractParts.jsx';
@@ -19,15 +20,15 @@ const STATUS_TABS = [
   { id: 'Ended', label: 'Ended' },
   { id: 'Cancelled', label: 'Cancelled' },
 ];
-const STATUS_TONE = { Active: 'success', Scheduled: 'info', Proposed: 'attention', 'Changes requested': 'warning', 'Cancellation requested': 'warning', Expired: undefined, Ended: undefined, Cancelled: undefined };
+const STATUS_TONE = { Active: 'success', Scheduled: 'info', Proposed: 'attention', 'Changes requested': 'warning', 'Cancellation requested': 'warning', Expired: undefined, Ended: undefined, Cancelled: undefined, Declined: undefined };
 // Prototype: show the dev toggles in production too (flip to import.meta.env.DEV to hide in prod).
 const SHOW_DEV_TOOLS = true;
 
 // Every company's agreement in one list. A row opens it in the editor, as a page here
 // (OPEN_AGREEMENT_EDITOR) — a past one opens as it was, read-only. An Active one can
-// be ended and a Scheduled or Proposed one deleted from its row (canDeleteAgreement:
-// never one its buyers must approve); a Proposed one shows where its buyer's answer
-// stands. One cancelled at its buyers' request is Cancelled, read-only as other past ones.
+// be ended from its row, and one cancelled before it started deleted (canDeleteAgreement:
+// never one that ran); a Proposed one shows where its buyer's answer stands. One cancelled at its buyers' request is Cancelled, read-only as
+// other past ones.
 export function Agreements() {
   const { state, dispatch } = useStore();
   const [status, setStatus] = useState('all');
@@ -66,16 +67,23 @@ export function Agreements() {
   );
 
   const q = search.trim().toLowerCase();
-  const rows = all
-    .filter((a) => (status === 'all' || a.status === status)
-      && (!q || `${a.number} ${a.name} ${companyOf(a.companyId)?.name || ''}`.toLowerCase().includes(q)))
-    .sort((a, b) => PAST_STATUSES.includes(a.status) - PAST_STATUSES.includes(b.status) || String(a.number).localeCompare(String(b.number)))
-    .map((a) => {
+  // One row per contract: a contract whose locations each keep their own snapshot
+  // (contractGroups.js, ?case=locations) is one row, its status counted by location.
+  const over = (parts) => parts.every((a) => PAST_STATUSES.includes(a.status));
+  const rows = contractGroups(all)
+    .map((group) => (group.length > 1 && partsOf(state.db, group[0]).length === group.length ? partsOf(state.db, group[0]) : group))
+    .filter((parts) => (status === 'all' || parts.some((a) => a.status === status))
+      && (!q || `${parts[0].number} ${parts[0].name} ${companyOf(parts[0].companyId)?.name || ''}`.toLowerCase().includes(q)))
+    .sort((a, b) => over(a) - over(b) || String(a[0].number).localeCompare(String(b[0].number)))
+    .map((parts) => {
+      const a = parts.find((x) => !PAST_STATUSES.includes(x.status)) || parts[0];
+      const perLocation = parts.length > 1;
       const company = companyOf(a.companyId);
       const linkId = `${rowId}-${a.id}`;
-      // A past one opens as it was (read-only); any other in the editor.
+      // A past one opens as it was (read-only); any other in the editor — one with a
+      // snapshot per location on its first location still running.
       const open = () => (PAST_STATUSES.includes(a.status) ? setViewing(a) : dispatch({ type: 'OPEN_AGREEMENT_EDITOR', agreementId: a.id }));
-      const days = expiringSoon(a, state.db) ? daysUntil(a.endDate) : null;
+      const names = perLocation ? parts.map((x) => locationOf(company, x)?.name).filter(Boolean) : [];
       return (
         // The row opens it; its number is the keyboard target (the click bubbles up).
         <tr key={a.id} className="cd-row-link" onClick={open}>
@@ -86,52 +94,60 @@ export function Agreements() {
             <span className="cd-sub">{a.name || 'Untitled contract'}</span>
           </td>
           <td className="cd-nowrap">{company?.name || '—'}</td>
-          <td>{company ? agreementAppliesToLabel(company, a) : '—'}</td>
-          <td className="cd-nowrap">
-            {agreementDatesLabel(a)}
-            {days != null ? <span className="cd-sub cd-sub--caution">{days === 0 ? 'Ends today' : `Ends in ${days} day${days === 1 ? '' : 's'}`}</span> : null}
-          </td>
-          <td className="cd-num cd-nowrap">{agreementTermCount(state.db, a)}</td>
-          <td className="cd-nowrap">{a.version ? `v${a.version}` : '—'}</td>
+          <td>{perLocation ? (names.length > 2 ? `${names.length} locations` : names.join(', ')) : company ? agreementAppliesToLabel(company, a) : '—'}</td>
           <td>
-            <StatusDot tone={STATUS_TONE[statusLabel(a)]}>{statusLabel(a)}</StatusDot>
-            {/* A request waiting says so under its status, which stays: "Version 2
-                awaiting buyer", "Changes requested", "Cancellation requested" (pendingNote). */}
-            {pendingNote(a) ? <span className="cd-sub">{pendingNote(a)}</span> : null}
-            {/* Sent to the buyer: where their answer stands (a request of theirs is in
-                pendingNote, above). */}
-            {proposalState(a) && proposalState(a) !== 'changes' && proposalState(a) !== 'cancel' ? <span className="cd-sub">{PROPOSAL_LABEL[proposalState(a)]}</span> : null}
+            {perLocation ? (
+              // How many of its locations are in each status: "Active · 1", "Proposed · 1".
+              <span style={{ display: 'inline-flex', flexWrap: 'wrap', columnGap: 12, rowGap: 2 }}>
+                {statusCounts(parts).map(({ status: st, count }) => (
+                  <StatusDot key={st} tone={STATUS_TONE[st]}>{`${st} · ${count}`}</StatusDot>
+                ))}
+              </span>
+            ) : (
+              <>
+                <StatusDot tone={STATUS_TONE[statusLabel(a)]}>{statusLabel(a)}</StatusDot>
+                {/* A request waiting says so under its status, which stays: "Version 2
+                    awaiting buyer", "Changes requested", "Cancellation requested" (pendingNote). */}
+                {pendingNote(a) ? <span className="cd-sub">{pendingNote(a)}</span> : null}
+                {/* Sent to the buyer: where their answer stands (a request of theirs is in
+                    pendingNote, above). */}
+                {proposalState(a) && proposalState(a) !== 'changes' && proposalState(a) !== 'cancel' ? <span className="cd-sub">{PROPOSAL_LABEL[proposalState(a)]}</span> : null}
+              </>
+            )}
           </td>
           <td className="cd-actions cd-num" onClick={(e) => e.stopPropagation()}>
-            <span className="cd-row-actions">
-              {/* Not while its buyers haven't answered your request to end it. */}
-              {a.status === 'Active' && canEndAgreement(a) ? (
-                <>
-                  <s-button
-                    icon="stop-circle"
-                    variant="tertiary"
-                    tone="critical"
-                    accessibilityLabel={`End ${a.number}`}
-                    interestFor={`${linkId}-end-tip`}
-                    onClick={() => setEnding(a)}
-                  />
-                  <s-tooltip id={`${linkId}-end-tip`}>End contract</s-tooltip>
-                </>
-              ) : null}
-              {canDeleteAgreement(a) ? (
-                <>
-                  <s-button
-                    icon="delete"
-                    variant="tertiary"
-                    tone="critical"
-                    accessibilityLabel={`Delete ${a.number}`}
-                    interestFor={`${linkId}-delete-tip`}
-                    onClick={() => setDeleting(a)}
-                  />
-                  <s-tooltip id={`${linkId}-delete-tip`}>Delete contract</s-tooltip>
-                </>
-              ) : null}
-            </span>
+            {/* One with a snapshot per location is ended or deleted on its page, a location at a time. */}
+            {perLocation ? null : (
+              <span className="cd-row-actions">
+                {/* Not while its buyers haven't answered your request to end it. */}
+                {a.status === 'Active' && canEndAgreement(a) ? (
+                  <>
+                    <s-button
+                      icon="stop-circle"
+                      variant="tertiary"
+                      tone="critical"
+                      accessibilityLabel={`End ${a.number}`}
+                      interestFor={`${linkId}-end-tip`}
+                      onClick={() => setEnding(a)}
+                    />
+                    <s-tooltip id={`${linkId}-end-tip`}>End contract</s-tooltip>
+                  </>
+                ) : null}
+                {canDeleteAgreement(a) ? (
+                  <>
+                    <s-button
+                      icon="delete"
+                      variant="tertiary"
+                      tone="critical"
+                      accessibilityLabel={`Delete ${a.number}`}
+                      interestFor={`${linkId}-delete-tip`}
+                      onClick={() => setDeleting(a)}
+                    />
+                    <s-tooltip id={`${linkId}-delete-tip`}>Delete contract</s-tooltip>
+                  </>
+                ) : null}
+              </span>
+            )}
           </td>
         </tr>
       );
@@ -171,17 +187,14 @@ export function Agreements() {
         </div>
         {rows.length ? (
           <div className="cd-table-scroll">
-            {/* Company, dates and terms on one line (each row stays two lines at most); the
-                cells' sides a little tighter so they fit. */}
+            {/* Dates, terms and versions are each location's (its contract page), so the
+                list has the contract, its company, its locations and their status. */}
             <table className="cd-table cd-table--dense">
               <thead>
                 <tr>
                   <th>Contract</th>
                   <th>Company</th>
-                  <th>Applies to</th>
-                  <th>Dates</th>
-                  <th className="cd-num">Terms</th>
-                  <th>Version</th>
+                  <th>Locations</th>
                   <th>Status</th>
                   <th className="cd-actions">
                     <span className="cd-visually-hidden">Actions</span>

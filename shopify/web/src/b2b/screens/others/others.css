@@ -5,7 +5,6 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding-top: 4px;
 }
 
 .oth-menu__item {
@@ -44,12 +43,47 @@
   margin-inline-end: 4px;
 }
 
+/* A card's title row, at the top inside it (Sender email with its info button,
+   Notification templates); the row under it starts close below. */
+.oth-card-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 12px 16px 0;
+}
+.oth-card-head + .cd-list-row {
+  padding-top: 4px;
+}
+
 /* Notification templates card: a hairline under the tabs and between the rows. */
 .oth-divider {
   border-top: 1px solid #ebebeb;
 }
+/* A row: its text on the left, the switch and edit icon on the right. */
 .oth-notif-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
   padding: 12px 16px;
+}
+.oth-notif-row__text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.oth-notif-row__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.oth-notif-row__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
 }
 .oth-notif-row + .oth-notif-row {
   border-top: 1px solid #ebebeb;

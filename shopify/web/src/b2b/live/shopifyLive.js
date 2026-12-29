@@ -20,7 +20,7 @@ import {
 } from '../pricing.js';
 import { effectiveRules, productRuleFor, ORDER_FIELDS, settingOf, cartProblems, spentSoFar, limitLevel, limitRules } from '../limits.js';
 import { normalizeDb, recomputeBuyers } from '../dbHelpers.js';
-import { joinLaterLocations, liveContractPricing, syncContractDates, seedSnapshots, stampContractLimits, ownContractTerms, storefrontContracts, fmtDay } from '../agreements.js';
+import { joinLaterLocations, liveContractPricing, syncContractDates, seedSnapshots, stampContractLimits, ownContractTerms, dropOrphanTerms, storefrontContracts, fmtDay } from '../agreements.js';
 import { money } from '../format.js';
 import { applyBuyerEvents, BUYER_EVENTS_KEY } from '../buyerEvents.js';
 
@@ -31,6 +31,7 @@ export const APP_DATA_KEY = 'app_data';
 export const STOREFRONT_KEY = 'storefront';
 // JSON metafield values are limited to 128KB (API 2026-04 and later).
 const MAX_JSON = 128 * 1024;
+const bytes = (s) => new Blob([s]).size;
 
 // ── Admin API ───────────────────────────────────────────────────────────────
 // In Shopify admin, App Bridge answers `shopify:admin/…` with the app's access
@@ -212,6 +213,63 @@ const SAVE_MUTATION = `#graphql
       userErrors { field message code }
     }
   }`;
+const DELETE_MUTATION = `#graphql
+  mutation QsDelete($metafields: [MetafieldIdentifierInput!]!) {
+    metafieldsDelete(metafields: $metafields) {
+      userErrors { field message }
+    }
+  }`;
+
+// ── The app's data in parts ─────────────────────────────────────────────────
+// Over Shopify's 128 KB for one metafield, the app's data is saved in parts:
+// app_data holds { v, parts: n } and its JSON is split over app_data_1…n (each part
+// a JSON string). One save sets at most 25 metafields — the parts, app_data and the
+// storefront data — so up to 23 parts.
+const partKey = (i) => `${APP_DATA_KEY}_${i}`;
+const MAX_PARTS = 23;
+// The app's data (its JSON) as [key, value] metafields: whole when it fits.
+function appDataFields(app) {
+  if (bytes(app) <= MAX_JSON) return [[APP_DATA_KEY, app]];
+  const parts = [];
+  for (let i = 0; i < app.length; ) {
+    let n = Math.min(app.length - i, 100000);
+    let part = JSON.stringify(app.slice(i, i + n));
+    while (bytes(part) > MAX_JSON) {
+      n = Math.floor(n * 0.9);
+      part = JSON.stringify(app.slice(i, i + n));
+    }
+    parts.push(part);
+    i += n;
+  }
+  if (parts.length > MAX_PARTS) throw new Error('The app’s data is too big to save to Shopify');
+  return [[APP_DATA_KEY, JSON.stringify({ v: 1, parts: parts.length })], ...parts.map((p, i) => [partKey(i + 1), p])];
+}
+// The app's data as saved, from app_data's value (`raw`): { appData, raw, parts } —
+// in parts, read and joined (`raw`: the whole JSON). `run(query)` → its data: the
+// Admin API here; the backend passes its own.
+export async function loadAppData(raw, run = graphql) {
+  let head = null;
+  try {
+    head = raw ? JSON.parse(raw) : null;
+  } catch {
+    head = null;
+  }
+  if (!head?.parts) return { appData: head, raw, parts: 0 };
+  const keys = Array.from({ length: head.parts }, (_, i) => partKey(i + 1));
+  const data = await run(`#graphql
+    query QsAppDataParts {
+      currentAppInstallation { ${keys.map((k, i) => `p${i}: metafield(namespace: "${NAMESPACE}", key: "${k}") { value }`).join(' ')} }
+    }`);
+  // A part missing: stop rather than open (and save) the app without its data.
+  const whole = keys
+    .map((k, i) => {
+      const part = JSON.parse(data.currentAppInstallation[`p${i}`]?.value ?? 'null');
+      if (typeof part !== 'string') throw new Error(`The app’s data is missing ${k}`);
+      return part;
+    })
+    .join('');
+  return { appData: JSON.parse(whole), raw: whole, parts: head.parts };
+}
 
 async function allPages(query, pick, max = 10) {
   const out = [];
@@ -260,13 +318,9 @@ export async function fetchStore() {
     if (addressOf.has(o.id)) o.shippingAddress = addressOf.get(o.id);
   });
   const access = LEVELS[Math.max(...[companies, customers, orders].map((x) => LEVELS.indexOf(x.level)))];
-  const raw = { app: app.currentAppInstallation.appData?.value || null, storefront: app.currentAppInstallation.storefront?.value || null };
-  let appData = null;
-  try {
-    appData = raw.app ? JSON.parse(raw.app) : null;
-  } catch {
-    appData = null;
-  }
+  const loaded = await loadAppData(app.currentAppInstallation.appData?.value || null);
+  const raw = { app: loaded.raw, storefront: app.currentAppInstallation.storefront?.value || null, parts: loaded.parts };
+  const { appData } = loaded;
   // What buyers sent from their customer account (buyerEvents.js), applied in buildLiveDb.
   let buyerEvents = [];
   try {
@@ -279,8 +333,9 @@ export async function fetchStore() {
   return { products, companies: companies.value, customers: customers.value, orders: orders.value, requests: requests.value, access, installationId: app.currentAppInstallation.id, currency: app.shop.currencyCode, appData, buyerEvents };
 }
 
-// What the store holds now (its raw values), so a save only writes what changed.
-let saved = { app: null, storefront: null };
+// What the store holds now (its raw values; `parts`: how many app_data is in), so a
+// save only writes what changed.
+let saved = { app: null, storefront: null, parts: 0 };
 
 // ── Store records → the app's ───────────────────────────────────────────────
 const numId = (gid) => String(gid || '').split('/').pop();
@@ -604,7 +659,9 @@ export function buildLiveDb(store) {
         orders: Number(c.numberOfOrders) || 0,
       };
     });
-  return stampRequestHolds(stampContractLimits(syncContractDates(seedSnapshots(ownContractTerms(db)))));
+  // Contracts' own pricing and limits whose contract is gone are dropped (saved on the
+  // next save).
+  return stampRequestHolds(stampContractLimits(syncContractDates(seedSnapshots(dropOrphanTerms(ownContractTerms(db))))));
 }
 
 // ── What the storefront shows ──────────────────────────────────────────────
@@ -613,9 +670,11 @@ export function buildLiveDb(store) {
 // keyed by Shopify ids, the way the theme app extension looks them up. The same
 // engine as the app's price preview and order limit checks.
 const round = (n) => Math.round(n * 100) / 100;
-// A variant's quantity prices: [from, to (null: and up), unit price] — the discount
-// off the base or the Shopify price, never above the price the buyer pays anyway.
-// `basis`: which quantities count together (all_selected | per_product | per_variant).
+// A variant's quantity prices: the quantity pricing (`id`, `name`, `basis`: which
+// quantities count together — all_selected | per_product | per_variant — and its
+// ranges' `bounds`: [from, to (null: and up)]) and the unit price in each range
+// (`prices`) — the discount off the base or the Shopify price, never above the price
+// the buyer pays anyway.
 function quantityPrices(company, location, product, variant, b2bPrice, policies) {
   const holder = hasOwnSlot(location, 'quantity') ? location : company;
   const q = companyActiveQuantityPolicies(holder, policies).find((p) => quantityInScope(p, product));
@@ -623,13 +682,11 @@ function quantityPrices(company, location, product, variant, b2bPrice, policies)
   const pays = b2bPrice ?? variant.list;
   const basis = q.volumeBasis === 'base' ? pays : variant.list;
   return {
+    id: q.id,
     name: q.name,
     basis: q.quantityBasis || 'all_selected',
-    ranges: q.volumeRanges.map((r) => [
-      Number(r.from) || 1,
-      r.to == null || r.to === '' ? null : Number(r.to),
-      Math.min(pays, round(applyAdjustment('decrease', r.valueType, r.value, basis))),
-    ]),
+    bounds: q.volumeRanges.map((r) => [Number(r.from) || 1, r.to == null || r.to === '' ? null : Number(r.to)]),
+    prices: q.volumeRanges.map((r) => Math.min(pays, round(applyAdjustment('decrease', r.valueType, r.value, basis)))),
   };
 }
 // The merchant's own message for a limit, when buyers see it (limits.js ownMessage):
@@ -676,7 +733,12 @@ export function storefrontOf(db, currency = 'USD') {
       // prices: variant → [price, the pricing that sets it (its index in `pricings`)].
       const prices = {};
       const pricings = [];
+      // tiers: variant → [its quantity pricing (its index in `quantity`: { name,
+      // basis, bounds }), the unit price in each of its ranges] — what the variants
+      // share is kept once, so the data stays under Shopify's 128 KB.
       const tiers = {};
+      const quantity = [];
+      const quantityIds = [];
       (db.products || []).forEach((p) => {
         productVariants(p).forEach((v) => {
           const price = resolvedPriceFor(c, p, db.policies, v, l);
@@ -686,7 +748,13 @@ export function storefrontOf(db, currency = 'USD') {
             prices[v.gid] = [price, pricings.indexOf(name)];
           }
           const qty = quantityPrices(c, l, p, v, price, db.policies);
-          if (qty) tiers[v.gid] = qty;
+          if (qty) {
+            if (!quantityIds.includes(qty.id)) {
+              quantityIds.push(qty.id);
+              quantity.push({ name: qty.name, basis: qty.basis, bounds: qty.bounds });
+            }
+            tiers[v.gid] = [quantityIds.indexOf(qty.id), ...qty.prices];
+          }
         });
       });
       const rec = effectiveRules(db, c.id, l.id);
@@ -709,7 +777,7 @@ export function storefrontOf(db, currency = 'USD') {
       // `periodBadge: false`: the order limit in force turned its counting badge off (the
       // cart and the B2B Portal don't show what's left this week or month).
       const badge = rec.order?.limit?.periodBadge === false ? { periodBadge: false } : {};
-      locations[locationGid(l.id)] = { company: c.name, location: l.name, pricings, prices, tiers, order, messages, products, ...badge, ...(contract ? { contract } : {}) };
+      locations[locationGid(l.id)] = { company: c.name, location: l.name, pricings, prices, quantity, tiers, order, messages, products, ...badge, ...(contract ? { contract } : {}) };
     });
   });
   return { v: 1, currency, locations };
@@ -720,16 +788,23 @@ export function storefrontOf(db, currency = 'USD') {
 export async function saveLive(installationId, db, currency) {
   const app = JSON.stringify(appDataOf(db));
   const storefront = JSON.stringify(storefrontOf(db, currency));
-  const metafields = [];
-  if (app !== saved.app) metafields.push({ ownerId: installationId, namespace: NAMESPACE, key: APP_DATA_KEY, type: 'json', value: app });
-  if (storefront !== saved.storefront) metafields.push({ ownerId: installationId, namespace: NAMESPACE, key: STOREFRONT_KEY, type: 'json', value: storefront });
+  const field = (key, value) => ({ ownerId: installationId, namespace: NAMESPACE, key, type: 'json', value });
+  const appFields = app !== saved.app ? appDataFields(app) : null;
+  const metafields = (appFields || []).map(([key, value]) => field(key, value));
+  if (storefront !== saved.storefront) {
+    if (bytes(storefront) > MAX_JSON) throw new Error('The app’s data is over Shopify’s 128 KB limit');
+    metafields.push(field(STOREFRONT_KEY, storefront));
+  }
   if (!metafields.length) return false;
-  metafields.forEach((m) => {
-    if (new Blob([m.value]).size > MAX_JSON) throw new Error('The app’s data is over Shopify’s 128 KB limit');
-  });
   const data = await graphql(SAVE_MUTATION, { metafields });
   const errors = data.metafieldsSet.userErrors;
   if (errors.length) throw new Error(errors.map((e) => e.message).join(' · '));
-  saved = { app, storefront };
+  // Parts left from a bigger save, which app_data no longer counts.
+  const parts = appFields ? appFields.length - 1 : saved.parts;
+  if (parts < saved.parts) {
+    const left = Array.from({ length: saved.parts - parts }, (_, i) => ({ ownerId: installationId, namespace: NAMESPACE, key: partKey(parts + i + 1) }));
+    await graphql(DELETE_MUTATION, { metafields: left }).catch(() => {});
+  }
+  saved = { app, storefront, parts };
   return true;
 }

@@ -21,7 +21,7 @@
 //                  seller's request to end it — kind 'end-approve' | 'end-decline', with
 //                  `requestAt` (that request's time) — kept apart, in `endResponses`
 //                  (agreements.js endRequestOf): approved, it ends.
-import { activateApproved, contractAnswer } from './agreements.js';
+import { activateApproved, contractAnswer, restoreWithdrawn } from './agreements.js';
 
 export const BUYER_EVENTS_KEY = 'buyer_events';
 
@@ -37,10 +37,21 @@ function applyBuyerEvent(db, e) {
   }
   if (e.type === 'contract-response') {
     const ag = (db.agreements || []).find((a) => a.number === d.number);
+    if (!ag) return;
+    // An answer to a version the seller withdrew after it was sent: it waits for them
+    // again, so this answer settles it (agreements.js restoreWithdrawn).
+    const before = JSON.parse(JSON.stringify(ag));
+    const restored = restoreWithdrawn(ag, d, e.at, db);
     // One that couldn't have been sent then (agreements.js contractAnswer: an out-of-date
-    // page — answered already, a request open, a new version sent…) is dropped, as the
-    // real B2B Portal's backend turns it down.
-    if (!ag || contractAnswer(ag, d.kind, d, day(e.at)).error) return;
+    // page — answered already, a request open, a new version sent or withdrawn…) is
+    // dropped, as the real B2B Portal's backend turns it down.
+    if (contractAnswer(ag, d.kind, d, day(e.at)).error) {
+      if (restored) {
+        Object.keys(ag).forEach((k) => delete ag[k]);
+        Object.assign(ag, before);
+      }
+      return;
+    }
     // `time`: when it was sent (the B2B Portal lists the contract changed last first).
     const answer = { ...d, at: day(e.at), time: e.at };
     if (ag && String(d.kind).startsWith('end-')) ag.endResponses = [...(ag.endResponses || []), answer];

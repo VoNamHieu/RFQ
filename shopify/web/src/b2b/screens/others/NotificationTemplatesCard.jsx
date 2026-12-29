@@ -1,12 +1,11 @@
 import React, { useState } from 'react';
 import { Tabs, useWcId } from '../../../shared/wc.jsx';
-import { CdSection } from '../../components/companyLayout.jsx';
 
 // "Notification templates" card: every notification email in one list, a tab per
 // group (Registrations, and in the version with order limits and contracts, Order
-// requests and Contracts). Each row: its title and when it's sent, who gets it
-// (recipientOf), and its on/off switch and edit icon. The switch is disabled until a
-// sender email is connected.
+// requests and Contracts). Each row: its title with who gets it (recipientOf) beside
+// it and when it's sent under them, and on the right its on/off switch and edit icon.
+// The switch is disabled until a sender email is connected.
 export function NotificationTemplatesCard({
   groups,
   notifications,
@@ -21,11 +20,14 @@ export function NotificationTemplatesCard({
   const items = groups[groupIndex].items;
   const isToggleDisabled = !isConnected;
 
-  // The company page's look: the title above a bordered card — the tabs on top, then a
-  // row per notification, split by hairlines.
+  // A bordered card: its title at the top inside it, then the tabs, then a row per
+  // notification, split by hairlines.
   return (
-    <CdSection title="Notification templates">
+    <section>
       <div className="cd-card">
+      <div className="oth-card-head">
+        <h2 className="cd-section__title">Notification templates</h2>
+      </div>
       <Tabs
         tabs={groups.map((g) => ({ id: g.id, content: g.label, badge: String(g.items.length) }))}
         selected={groupIndex}
@@ -40,47 +42,39 @@ export function NotificationTemplatesCard({
 
         return (
           <div key={item.key} className="oth-notif-row">
-            <div>
-              {/* Three columns once the section column (beside the settings menu)
-                  is wider than 520px, stacked below it. Values with commas are
-                  quoted, or the comma in minmax() reads as the fallback's. */}
-              <s-grid
-                gridTemplateColumns='@container oth-content (inline-size > 520px) "minmax(0, 3fr) minmax(0, 2fr) auto", "1fr"'
-                gap="small-200"
-                alignItems="center"
-              >
-                <s-stack gap="small-500">
-                  <s-text fontWeight="semibold">{item.title}</s-text>
-                  <s-text color="subdued">{item.description}</s-text>
-                </s-stack>
-                <s-stack direction="inline" gap="small-200">
-                  {to.badges.map((b) => (
-                    <s-badge key={b} tone={b === 'Customer' ? 'info' : undefined}>
-                      {b}
-                    </s-badge>
-                  ))}
-                </s-stack>
-                {/* On/off switch (disabled while disconnected) and an unstyled edit icon button (Icon tone base). */}
-                <s-stack direction="inline" gap="small-300" alignItems="center" justifyContent="end">
-                  <s-switch
-                    accessibilityLabel={`Turn ${item.title} on or off`}
-                    checked={isEnabled}
-                    disabled={isToggleDisabled}
-                    onChange={(e) => {
-                      if (e.currentTarget.checked !== isEnabled) onToggleNotification(item.key);
-                    }}
-                  />
-                  <s-clickable inlineSize="20px" accessibilityLabel={`Edit ${item.title}`} interestFor={editTip} onClick={() => onEditNotification(item)}>
-                    <s-icon type="edit" />
-                  </s-clickable>
-                  <s-tooltip id={editTip}>Click to edit</s-tooltip>
-                </s-stack>
-              </s-grid>
+            {/* Its title with who gets it beside it, and when it's sent under them. */}
+            <div className="oth-notif-row__text">
+              <div className="oth-notif-row__title">
+                <s-text fontWeight="semibold">{item.title}</s-text>
+                {to.badges.map((b) => (
+                  <s-badge key={b}>{b}</s-badge>
+                ))}
+              </div>
+              <s-text color="subdued">{item.description}</s-text>
+            </div>
+            {/* On/off switch (disabled while disconnected) and the edit icon button. */}
+            <div className="oth-notif-row__actions">
+              <s-switch
+                accessibilityLabel={`Turn ${item.title} on or off`}
+                checked={isEnabled}
+                disabled={isToggleDisabled}
+                onChange={(e) => {
+                  if (e.currentTarget.checked !== isEnabled) onToggleNotification(item.key);
+                }}
+              />
+              <s-button
+                variant="tertiary"
+                icon="edit"
+                accessibilityLabel={`Edit ${item.title}`}
+                interestFor={editTip}
+                onClick={() => onEditNotification(item)}
+              />
+              <s-tooltip id={editTip}>Click to edit</s-tooltip>
             </div>
           </div>
         );
       })}
       </div>
-    </CdSection>
+    </section>
   );
 }

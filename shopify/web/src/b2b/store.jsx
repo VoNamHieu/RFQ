@@ -26,6 +26,7 @@ import {
   recordContractNumber,
   stampContractLimits,
   joinLaterLocations,
+  settleAddedWhileWaiting,
   isContractTerm,
   contractOf,
   noStagedTerms,
@@ -46,6 +47,8 @@ import {
   latestRequestOf,
   liveChangeRequestOf,
   sellerBusyOf,
+  declinedSendOf,
+  withdrawProposal,
   changesToAnswer,
   canEndAgreement,
   endRequestOf,
@@ -61,6 +64,8 @@ import {
   newContractPricingId,
   proposalState,
   approvedTakeovers,
+  PAST_STATUSES,
+  withdrawVersion,
 } from './agreements.js';
 import { todayISO, registrationDuplicates, isD2CRegistration } from './registrations.js';
 import {
@@ -341,6 +346,11 @@ function openContractEditor(state, ag, returnTo = { view: state.view, selectedCo
 // Discard goes back to.
 function withEditorStart(ed) {
   return { ...ed, pristine: editedOf(ed), base: { draft: clone(ed.draft), staged: clone(ed.staged || null), loaded: ed.loaded ?? null } };
+}
+// After Send to buyer or Save as version the editor stays, on the contract as saved;
+// closing it still goes back where it was opened from (`returnTo`).
+function editorAfterSave(state, ag) {
+  return withEditorStart({ ...editorStartOf(ag), returnTo: state.agreementEditor?.returnTo || null });
 }
 
 // The pricing editor's edits (its pricing, and the company's locations picked for it),
@@ -865,6 +875,8 @@ function reducer(state, action) {
         companyIds: (l.companyIds || []).filter((id) => !ids.includes(id)),
         locationKeys: (l.locationKeys || []).filter((k) => !ids.some((id) => k.startsWith(`${id}::`))),
       }));
+      // Its contracts go, and with them their own pricing and limits.
+      (db.agreements || []).filter((a) => ids.includes(a.companyId)).forEach((ag) => dropOwnTerms(db, ag, []));
       db.agreements = (db.agreements || []).filter((a) => !ids.includes(a.companyId));
       const goList = ids.includes(state.selectedCompany);
       return {
@@ -1204,9 +1216,14 @@ function reducer(state, action) {
       return { ...state, db };
     }
     // Buyers' answers sent from the storefront's B2B Portal while this app is open.
+    // The contract open in the editor, over now (its buyers approved cancelling or ending
+    // it, or declined it): the editor closes — it can't be changed or activated again.
     case 'SYNC_BUYER_EVENTS': {
       const db = clone(state.db);
-      return applyBuyerEvents(db, action.events) ? { ...state, db } : state;
+      if (!applyBuyerEvents(db, action.events)) return state;
+      const open = state.agreementEditor?.draft?.id && (db.agreements || []).find((a) => a.id === state.agreementEditor.draft.id);
+      const over = !!open && PAST_STATUSES.includes(open.status);
+      return { ...state, db, ...(over ? { ...(state.agreementEditor.returnTo || {}), agreementEditor: null } : {}) };
     }
     // ----- Orders held by an order maximum sent for review (order limits) -----
     // Approving sends the buyer an invoice for the held draft order: it stays a
@@ -1253,7 +1270,9 @@ function reducer(state, action) {
         return { ...state, view: 'agreements', agreementEditor: withEditorStart({ draft, staged, returnTo: action.returnTo || null }) };
       }
       const found = action.agreementId && (state.db.agreements || []).find((a) => a.id === action.agreementId);
-      if (found) return openContractEditor(state, found, action.returnTo || null);
+      // One that's over (Cancelled, Ended, Expired, Declined) isn't opened in the editor:
+      // it's read-only.
+      if (found) return PAST_STATUSES.includes(found.status) ? state : openContractEditor(state, found, action.returnTo || null);
       if (!action.companyId) {
         return { ...state, view: 'agreements', agreementEditor: withEditorStart({ draft: newAgreement(state.db, null), staged: noStagedTerms(), returnTo: action.returnTo || null, pickCompany: true }) };
       }
@@ -1261,17 +1280,20 @@ function reducer(state, action) {
       if (!company) return state;
       const fresh = newAgreement(state.db, company);
       // Picking every location counts as all (see LocationScopePicker). Its start date
-      // follows the Active contracts at those locations.
+      // follows the Active contracts at those locations. "Automatically apply this
+      // contract to locations added later" stays on, as for any new contract.
       if (action.locationIds && action.locationIds.length < (company.locations || []).length) {
         fresh.locationIds = action.locationIds;
-        fresh.applyLater = false;
         fresh.startDate = defaultStartDate(state.db, company.id, fresh.locationIds);
       }
       return { ...state, view: 'agreements', agreementEditor: withEditorStart({ draft: fresh, staged: noStagedTerms(), returnTo: action.returnTo || null }) };
     }
     // A version picked in the contract editor's Version history: the editor goes on from
     // it (draftFromEntry) — what was edited and not saved goes (the editor asks first).
-    // Going on from it is an edit: saved (the save bar), it's the contract's saved changes.
+    // Picking it is only viewing it: the editor starts from it (withEditorStart), so no
+    // save bar — Send to buyer (or Save as version) goes on from it as it is, when it
+    // differs from the version in force; edited, the save bar shows, and Discard comes
+    // back to it.
     case 'LOAD_AGREEMENT_VERSION': {
       const ed = state.agreementEditor;
       const ag = ed && (state.db.agreements || []).find((a) => a.id === ed.draft.id);
@@ -1279,7 +1301,7 @@ function reducer(state, action) {
       if (!h) return state;
       const loaded = draftFromEntry(ag, h);
       delete loaded.draft.unsent;
-      return { ...state, agreementEditor: { ...ed, ...loaded } };
+      return { ...state, agreementEditor: withEditorStart({ ...ed, ...loaded }) };
     }
     // Discard (save bar): back to the contract as it opened or was last saved.
     case 'AGREEMENT_EDITOR_DISCARD': {
@@ -1353,10 +1375,13 @@ function reducer(state, action) {
         db.agreements = db.agreements.filter((a) => a.id !== prev.id);
         prev = null;
       }
+      // One that's over (cancelled, ended…) isn't activated again.
+      if (PAST_STATUSES.includes(prev?.status)) return state;
       // One its buyers must approve goes to them instead (SEND_PROPOSAL).
       if (isLive(prev) && prev.approval) return state;
-      // Not over a contract its buyers approved (approvedTakeovers): they'd have to approve that.
-      if (approvedTakeovers(withStagedTerms(state.db, staged), draft, prev, prev?.status === 'Active').length) return state;
+      // Not over a contract its buyers approved (approvedTakeovers) unless saved with Buyer
+      // must approve: they'd have to approve that.
+      if (!draft.approval && approvedTakeovers(withStagedTerms(state.db, staged), draft, prev, prev?.status === 'Active').length) return state;
       const wasLive = isLive(prev);
       // A proposal the buyer approved is activated as the version they saw: no new
       // version unless its terms changed.
@@ -1371,6 +1396,9 @@ function reducer(state, action) {
       db.agreements = prev ? db.agreements.map((a) => (a.id === draft.id ? draft : a)) : [...(db.agreements || []), draft];
       // Its number is given out for good, even if it's deleted later.
       if (!prev) recordContractNumber(db, draft);
+      // A proposal activated: locations added while it waited for its buyers are worked
+      // out again now (as when they approve it).
+      if (activating) settleAddedWhileWaiting(db, draft, prev.addedWhileWaiting);
       saveStagedTerms(db, draft, staged);
       // Live terms come off first; they go back on if it's (still) in its dates.
       if (prev?.status === 'Active') unapplyAgreement(db, prev);
@@ -1391,9 +1419,11 @@ function reducer(state, action) {
       } else addVersion(db, draft, note);
       // Its own pricing and limits taken out in the editor go.
       dropOwnTerms(db, draft);
-      const returnTo = action.draft ? {} : state.agreementEditor?.returnTo || {};
+      // Saved as a version (Save and apply): the editor stays. Activated, it closes.
+      const stays = wasLive && !action.draft;
+      const returnTo = action.draft || stays ? {} : state.agreementEditor?.returnTo || {};
       const toast = wasLive ? `Version ${draft.version} saved` : draft.status === 'Scheduled' ? `${draft.number} scheduled` : `${draft.number} activated`;
-      return { ...state, db, ...returnTo, agreementEditor: action.draft ? state.agreementEditor : null, toast };
+      return { ...state, db, ...returnTo, agreementEditor: action.draft ? state.agreementEditor : stays ? editorAfterSave(state, draft) : null, toast };
     }
     // Send to buyer (Buyer must approve this contract ticked in its editor): the contract
     // goes to its buyers to approve as a new version, Proposed — nothing of it applies.
@@ -1406,16 +1436,25 @@ function reducer(state, action) {
       const staged = state.agreementEditor?.staged;
       draft.name = (draft.name || '').trim();
       draft.updatedAt = new Date().toISOString();
-      // What was saved and not sent goes with it (it's sent now).
+      // What was saved and not sent goes with it (it's sent now). Sent again, it covers
+      // the locations it's sent with now, ones added while the last send waited included.
       delete draft.unsent;
+      delete draft.addedWhileWaiting;
       let prev = draft.id ? (db.agreements || []).find((a) => a.id === draft.id) : null;
+      // A proposal the merchant withdrew (a Draft now: withdrawProposal) goes again as that
+      // proposal — its version, a new send of it, in its place.
+      const withdrawn = prev?.status === 'Draft' && prev.withdrawnProposal ? prev : null;
       // A Draft (saved, never activated or sent) goes as a new one, in its place.
       if (prev?.status === 'Draft') {
-        db.agreements = db.agreements.filter((a) => a.id !== prev.id);
+        if (!withdrawn) db.agreements = db.agreements.filter((a) => a.id !== prev.id);
         prev = null;
       }
-      // Not over a contract its buyers approved (approvedTakeovers): they'd have to approve that.
-      if (approvedTakeovers(withStagedTerms(state.db, staged), draft, prev, prev?.status === 'Active').length) return state;
+      // One that's over (cancelled, ended…) isn't sent again.
+      if (PAST_STATUSES.includes(prev?.status)) return state;
+      // A send its buyers declined isn't sent again as it was (declinedSendOf).
+      if ((prev || withdrawn) && declinedSendOf(prev || withdrawn, draft, withStagedTerms(state.db, staged), state.db)) return state;
+      // Over a contract its buyers approved (approvedTakeovers), it goes to them as any
+      // other: approving it, they approve the takeover too (activateApproved hands over).
       // Sent in answer to their requests for changes (changesToAnswer): the merchant's
       // message, when they add one, goes with each — the seller's reply the buyers read in
       // their B2B Portal (Activities log).
@@ -1438,7 +1477,7 @@ function reducer(state, action) {
         // What was saved and not sent is sent now.
         if (prev.pending) delete prev.unsent;
         if (prev.pending) prev.sentMessages = [...(prev.sentMessages || []), ...sent(pendingVersionOf(prev).version)];
-        return { ...state, db, ...(state.agreementEditor?.returnTo || {}), agreementEditor: null, toast: `Version ${pendingVersionOf(prev).version} sent to buyer` };
+        return { ...state, db, agreementEditor: editorAfterSave(state, prev), toast: `Version ${pendingVersionOf(prev).version} sent to buyer` };
       }
       if (prev && prev.status !== 'Proposed' && prev.status !== 'Scheduled') return state;
       // A proposal waiting for their answer isn't sent again until they answer (one thing at
@@ -1446,25 +1485,29 @@ function reducer(state, action) {
       if (prev?.status === 'Proposed' && proposalState(prev) === 'waiting') return state;
       draft.approval = true;
       if (replies.length) draft.replies = [...(prev.replies || []), ...replies];
-      draft.sentMessages = [...(prev?.sentMessages || []), ...sent(prev?.status === 'Proposed' ? prev.version || 1 : (prev?.version || 0) + 1)];
+      const was = prev || withdrawn;
+      draft.sentMessages = [...(was?.sentMessages || []), ...sent(prev?.status === 'Proposed' || withdrawn ? was.version || 1 : (prev?.version || 0) + 1)];
       if (!draft.id) {
         draft.id = `ag${Date.now()}`;
         while ((db.agreements || []).some((a) => a.id === draft.id)) draft.id += 'x';
       }
-      db.agreements = prev ? db.agreements.map((a) => (a.id === draft.id ? draft : a)) : [...(db.agreements || []), draft];
+      db.agreements = was ? db.agreements.map((a) => (a.id === draft.id ? draft : a)) : [...(db.agreements || []), draft];
       if (!prev) recordContractNumber(db, draft);
       saveStagedTerms(db, draft, staged);
       // Not going live: what it would take over is worked out again when it's activated.
       delete draft.takesOver;
       draft.status = 'Proposed';
-      const changes = prev ? agreementChanges(prev, draft, db, state.db) : '';
+      delete draft.withdrawnProposal;
+      // A withdrawn one: against what was sent (its Draft keeps the merchant's edits since).
+      const sentBefore = withdrawn ? { ...withdrawn, ...clone(withdrawn.withdrawnProposal.sent.fields) } : was;
+      const changes = was ? agreementChanges(sentBefore, draft, db, state.db) : '';
       // Not activated yet (Proposed): sent again it keeps its version — the change goes in
       // its Activities log (logProposalUpdate). A new one, or a Scheduled one going back
       // to its buyers, is a new version.
-      if (prev?.status === 'Proposed') logProposalUpdate(db, draft, changes);
+      if (prev?.status === 'Proposed' || withdrawn) logProposalUpdate(db, draft, changes, true);
       else addVersion(db, draft, prev ? `Sent to buyer again${changes ? ` · ${changes}` : ''}` : 'Sent to buyer');
       dropOwnTerms(db, draft);
-      return { ...state, db, ...(state.agreementEditor?.returnTo || {}), agreementEditor: null, toast: `${draft.number} sent to buyer` };
+      return { ...state, db, agreementEditor: editorAfterSave(state, draft), toast: `${draft.number} sent to buyer` };
     }
     // Decline request: the merchant turns down the buyer's latest request for changes
     // to a Proposed contract, with a reply they see in their B2B Portal. The contract
@@ -1529,6 +1572,27 @@ function reducer(state, action) {
       req.withdrawnAt = `${TODAY}T${new Date().toISOString().slice(11)}`;
       return { ...state, db, toast: req.cancel ? 'Cancel request withdrawn' : 'End request withdrawn' };
     }
+    // Withdraw version N: the merchant takes back the new version waiting for its buyers
+    // while they haven't answered it (agreements.js withdrawVersion) — the version they
+    // approved stays, their B2B Portal no longer asks them, and the editor opens on it as
+    // sent, to go on from.
+    // Withdraw proposal: back to Draft before its buyers answer it (withdrawProposal).
+    case 'WITHDRAW_PROPOSAL': {
+      const db = clone(state.db);
+      const ag = (db.agreements || []).find((a) => a.id === action.id);
+      if (!withdrawProposal(db, ag, `${TODAY}T${new Date().toISOString().slice(11)}`)) return state;
+      const editing = state.agreementEditor?.draft?.id === ag.id;
+      return { ...state, db, ...(editing ? { agreementEditor: editorAfterSave(state, ag) } : {}), toast: `${ag.number} withdrawn` };
+    }
+    case 'WITHDRAW_VERSION': {
+      const db = clone(state.db);
+      const ag = (db.agreements || []).find((a) => a.id === action.id);
+      const v = pendingVersionOf(ag);
+      if (!v || proposalState(v) !== 'waiting') return state;
+      withdrawVersion(ag, `${TODAY}T${new Date().toISOString().slice(11)}`);
+      const editing = state.agreementEditor?.draft?.id === ag.id;
+      return { ...state, db, ...(editing ? { agreementEditor: editorAfterSave(state, ag) } : {}), toast: `Version ${v.version} withdrawn` };
+    }
     // Extend: a new end date, same terms, as the next version. One saved with Buyer must
     // approve goes to its buyers first, as its next version: the version they approved
     // stays until they approve it — not approved by its end date, it expires then
@@ -1541,8 +1605,10 @@ function reducer(state, action) {
         // Not while their request, a version sent to them or your request to end it waits
         // (one thing at a time).
         if (sellerBusyOf(ag)) return state;
+        // Nor as an extension its buyers declined, unchanged (declinedSendOf).
+        if (declinedSendOf(ag, { ...pendingDraft(ag), endDate: action.endDate }, db)) return state;
         const staged = ag.pending ? ag.pending.staged : null;
-        sendPendingVersion(ag, { ...pendingDraft(ag), endDate: action.endDate }, staged, withStagedTerms(db, staged), db);
+        sendPendingVersion(ag, { ...pendingDraft(ag), endDate: action.endDate }, staged, withStagedTerms(db, staged), db, { extension: true });
         // Sent with a message (optional): their Seller's message on its card.
         const message = String(action.message || '').trim();
         if (message && ag.pending) ag.sentMessages = [...(ag.sentMessages || []), { version: pendingVersionOf(ag).version, at: TODAY, time: `${TODAY}T${new Date().toISOString().slice(11)}`, message }];
@@ -1587,8 +1653,8 @@ function reducer(state, action) {
         toast: `${ag.number} ${started ? 'ended' : 'cancelled'}`,
       };
     }
-    // Its own pricing and limits go with it. Never one its buyers must approve
-    // (canDeleteAgreement), before or after it's cancelled.
+    // Its own pricing and limits go with it. Only a Draft, or one cancelled before it
+    // started (canDeleteAgreement).
     case 'DELETE_AGREEMENT': {
       const ag = (state.db.agreements || []).find((a) => a.id === action.id);
       if (!canDeleteAgreement(ag)) return state;
@@ -1670,6 +1736,26 @@ function reducer(state, action) {
       const limits = on ? turnLimitOn(all, { ...limit, updatedAt: TODAY }) : all.map((l) => (l.id === action.id ? { ...l, status: 'Inactive', updatedAt: TODAY } : l));
       return { ...state, db: { ...state.db, limits }, toast: on ? 'Limit turned on' : 'Limit turned off' };
     }
+    // ----- The agent (agent/): what it prepared goes through the screens' own actions -----
+    // `steps`: those actions, run in order. Applied: only the data changes (the screen
+    // stays), and the change can be undone until anything else changes the data.
+    // `open`: opened in the app's own editor instead — the screens as the steps leave them.
+    case 'AGENT_RUN': {
+      const s = runAgentSteps(state, action.steps);
+      // Opened in an editor: its steps' own toasts ("1 limit copied") would tell only part of it.
+      if (action.open) return { ...s, toast: action.toast || s.toast };
+      if (s.db === state.db) return { ...state, toast: s.toast || state.toast };
+      return { ...state, db: s.db, toast: action.toast || s.toast, agentLast: { id: action.id, before: state.db, after: s.db } };
+    }
+    case 'AGENT_UNDO': {
+      const last = state.agentLast;
+      if (!last || last.id !== action.id) return state;
+      if (state.db !== last.after) return { ...state, toast: 'Can’t undo: something else changed since' };
+      return { ...state, db: last.before, agentLast: null, toast: 'Change undone' };
+    }
+    // A change of the agent's rejected in its review: the data without it (useAgent.js).
+    case 'AGENT_REVIEW':
+      return { ...state, db: action.db, agentLast: null, toast: action.toast || 'Change rejected' };
     case 'TOAST':
       return { ...state, toast: action.message };
     case 'CLEAR_TOAST':
@@ -1679,10 +1765,16 @@ function reducer(state, action) {
   }
 }
 
+// The state after the agent's steps (the screens' own actions), as the store would
+// make it — for its previews, and for AGENT_RUN. Pure: `state` isn't changed.
+export function runAgentSteps(state, steps) {
+  return (steps || []).reduce((s, a) => guardedReducer(s, a), state);
+}
+
 // A live contract's pricing and limits change only through it: any other action
 // that would take one off where it applies, turn it off or delete it is turned
 // down (the screens lock those actions first; this catches every other way).
-const CONTRACT_ACTIONS = new Set(['SAVE_AGREEMENT', 'SEND_PROPOSAL', 'DECLINE_CHANGES', 'REJECT_CANCELLATION', 'CANCEL_AGREEMENT', 'SYNC_BUYER_EVENTS', 'END_AGREEMENT', 'REQUEST_END', 'WITHDRAW_END_REQUEST', 'RENEW_AGREEMENT', 'DELETE_AGREEMENT', 'DELETE_COMPANY', 'DELETE_LOCATIONS', 'SET_EMPTY_MODE', 'SYNC_LIMITS']);
+const CONTRACT_ACTIONS = new Set(['SAVE_AGREEMENT', 'SEND_PROPOSAL', 'DECLINE_CHANGES', 'REJECT_CANCELLATION', 'CANCEL_AGREEMENT', 'SYNC_BUYER_EVENTS', 'END_AGREEMENT', 'REQUEST_END', 'WITHDRAW_END_REQUEST', 'WITHDRAW_VERSION', 'RENEW_AGREEMENT', 'DELETE_AGREEMENT', 'DELETE_COMPANY', 'DELETE_LOCATIONS', 'SET_EMPTY_MODE', 'SYNC_LIMITS']);
 function checkedReducer(state, action) {
   const next = reducer(state, action);
   if (next.db === state.db || CONTRACT_ACTIONS.has(action.type) || !versionFlags().agreements) return next;
@@ -1709,9 +1801,10 @@ export function StoreProvider({ live = null, children }) {
   // before this render.
   setContractPricing(liveContractPricing(state.db));
   // Inside Shopify admin: saved a moment after the last change (not the
-  // sample-data-hidden state, which would wipe the app's records).
+  // sample-data-hidden state, which would wipe the app's records, nor the UI
+  // simulation's demo records — main.jsx).
   useEffect(() => {
-    if (!live || state.emptyMode) return undefined;
+    if (!live || state.emptyMode || live.simulation) return undefined;
     const t = setTimeout(() => {
       saveLive(live.installationId, state.db, live.currency).catch((e) =>
         window.shopify?.toast?.show(`Couldn’t save to Shopify: ${e.message}`, { isError: true }),

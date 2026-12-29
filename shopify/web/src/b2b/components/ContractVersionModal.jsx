@@ -126,7 +126,7 @@ export function ContractVersionModal({ ag, version, onClose, onDuplicate }) {
           <s-query-container>
             <s-grid gridTemplateColumns="@container (inline-size > 640px) 2fr 1fr, 1fr" gap="large">
               {terms}
-              <VersionTimeline history={ag.history || []} current={shown} onView={(v, h) => setShown(h?.unapproved ? entryKey(h) : v)} />
+              <VersionTimeline ag={ag} history={ag.history || []} current={shown} onView={(v, h) => setShown(h?.unapproved ? entryKey(h) : v)} />
             </s-grid>
           </s-query-container>
         ) : (
