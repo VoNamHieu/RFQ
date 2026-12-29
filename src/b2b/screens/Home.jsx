@@ -9,6 +9,7 @@ import { isContractTerm } from '../agreements.js';
 import { DevStrip } from '../../shared/DevStrip.jsx';
 import { Modal } from '../../shared/wc.jsx';
 import { CdPageHead, CdSection, StatusDot } from '../components/companyLayout.jsx';
+import { useAgentLauncher } from '../agent/launcher.js';
 
 // Prototype: show the dev toggles in production too (flip to import.meta.env.DEV to hide in prod).
 const SHOW_DEV_TOOLS = true;
@@ -65,23 +66,33 @@ export function Home() {
   const openRfq = () => { window.location.href = withVersion('/'); };
 
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  // As the Pricing screen counts them: a contract's own pricing isn't the merchant's
+  // pricing. The step is done once one of them applies to someone (not Inactive).
+  const ownPricing = policies.filter((p) => !isContractTerm(p));
+  const pricingInUse = ownPricing.some((p) => policyStatus(p, db).label !== 'Inactive');
   const steps = [
     {
       title: 'Add your first B2B company',
+      icon: 'organization',
+      agentPrompt: 'Add my first B2B company from Shopify.',
       done: companies.length > 0,
       desc: companies.length ? `You've added ${plural(companies.length, 'company', 'companies')}.` : 'Add a company so its buyers can shop at B2B prices.',
       action: companies.length ? { content: 'View companies', onAction: () => viewCompanies() } : { content: 'Add company', onAction: addCompany },
     },
     {
       title: 'Set up pricing',
-      done: policies.length > 0,
-      desc: policies.length ? `You've created ${plural(policies.length, 'pricing', 'pricings')}.` : 'Create and assign pricing so buyers see the right prices.',
-      action: policies.length ? { content: 'View pricing', onAction: () => nav('pricing') } : { content: 'Create pricing', onAction: createPricing },
+      icon: 'product',
+      agentPrompt: 'Help me set up B2B pricing for my companies.',
+      done: pricingInUse,
+      desc: pricingInUse ? `You've created ${plural(ownPricing.length, 'pricing', 'pricings')}.` : 'Create custom prices and quantity breaks.',
+      action: ownPricing.length ? { content: 'View pricing', onAction: () => nav('pricing') } : { content: 'Create pricing', onAction: createPricing },
     },
     {
       title: 'Publish your registration form',
+      icon: 'clipboard',
+      agentPrompt: hasForm ? 'Help me publish my registration form.' : 'Create a registration form for my storefront.',
       done: formPublished,
-      desc: formPublished ? 'Buyers can apply for B2B access from your storefront.' : 'Let buyers submit their business details from your storefront.',
+      desc: formPublished ? 'Buyers can apply for B2B access from your storefront.' : 'Let new buyers apply for a B2B account.',
       action: { content: formPublished ? 'Edit form' : hasForm ? 'Preview form' : 'Create form', onAction: openForm },
     },
   ];
@@ -162,10 +173,11 @@ export function Home() {
             onDismiss={() => dispatch({ type: 'SET_HOME_GUIDE', hidden: true })} />
         )}
 
-        <CdSection title="Needs attention">
-          <div className="cd-card">
-            {attention.length ? (
-              attention.map((a) => (
+        {/* Shown only when something needs the merchant. */}
+        {attention.length ? (
+          <CdSection title="Needs attention">
+            <div className="cd-card">
+              {attention.map((a) => (
                 <div key={a.title} className="cd-list-row">
                   <div>
                     <span className="cd-primary">{a.title}</span>
@@ -173,12 +185,10 @@ export function Home() {
                   </div>
                   {a.action ? <s-button onClick={a.action.onAction}>{a.action.content}</s-button> : null}
                 </div>
-              ))
-            ) : (
-              <div className="cd-card__empty">You're all caught up. Nothing needs your attention right now.</div>
-            )}
-          </div>
-        </CdSection>
+              ))}
+            </div>
+          </CdSection>
+        ) : null}
 
         {/* Buyers are waiting on these; each order has its own decision. Why they wait is
             in the ⓘ; a row opens the order (the whole reason, the buyer's message). */}
@@ -347,92 +357,128 @@ function HeldOrderList({ items, db }) {
 
 // Shopify's setup-guide composition: progress "X of Y", collapsible, dismissible,
 // one step open at a time (the first unfinished one by default); a click on a
-// step's title opens it instead.
+// step's row opens it, or closes it when open. With the agent on (Shopify admin),
+// an unfinished step can be handed to it, and the guide ends with a box to ask it.
 function SetupGuide({ steps, doneCount, onDismiss }) {
+  const agent = useAgentLauncher();
   const firstOpen = steps.findIndex((s) => !s.done);
   const [open, setOpen] = useState(firstOpen);
   const [collapsed, setCollapsed] = useState(false);
   const pct = Math.round((doneCount / steps.length) * 100);
 
-  // A bordered card, as the company page's.
   return (
-    <div className="cd-card">
-      <div className="cd-card__body">
-      <s-stack gap="small">
-        {/* Header: title with its controls on one line, then the description, then progress. */}
-        <s-stack gap="small-400">
-          <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="small-400" alignItems="center">
-            <h2 className="cd-section__title">Setup guide</h2>
-            <s-stack direction="inline" gap="small-400">
-              <s-button variant="tertiary" icon="x" accessibilityLabel="Dismiss setup guide" onClick={onDismiss} />
-              <s-button variant="tertiary" icon={collapsed ? 'chevron-down' : 'chevron-up'}
-                accessibilityLabel={collapsed ? 'Expand setup guide' : 'Collapse setup guide'} onClick={() => setCollapsed((v) => !v)} />
-            </s-stack>
-          </s-grid>
+    <div className="cd-card sg">
+      <div className="sg__head">
+        <div>
+          <h2 className="cd-section__title">Setup guide</h2>
           <p className="cd-note">Use this guide to get your B2B store up and running.</p>
+        </div>
+        <s-stack direction="inline" gap="small-400">
+          <s-button variant="tertiary" icon="x" accessibilityLabel="Dismiss setup guide" onClick={onDismiss} />
+          <s-button variant="tertiary" icon={collapsed ? 'chevron-down' : 'chevron-up'}
+            accessibilityLabel={collapsed ? 'Expand setup guide' : 'Collapse setup guide'} onClick={() => setCollapsed((v) => !v)} />
         </s-stack>
-        <s-stack gap="small-300">
-          <s-paragraph fontSize="small" color="subdued">{`${doneCount} of ${steps.length} tasks completed`}</s-paragraph>
-          <s-grid gridTemplateColumns="minmax(0, 1fr) auto" gap="small" alignItems="center">
-            <s-progress value={pct} max={100} tone="success" accessibilityLabel="Setup progress" />
-            <s-text fontSize="small" color="subdued">{`${pct}%`}</s-text>
-          </s-grid>
-        </s-stack>
-        {!collapsed && (
-          <s-stack gap="small-400">
-            {steps.map((s, i) => (
-              <SetupStep key={s.title} step={s} open={i === open} current={i === firstOpen} onOpen={() => setOpen(i)} />
-            ))}
-          </s-stack>
-        )}
-      </s-stack>
       </div>
+      <div className="sg__progress">
+        <div className="sg__progress-row">
+          <span>{`${doneCount} of ${steps.length} tasks completed`}</span>
+          <span>{`${pct}%`}</span>
+        </div>
+        <div className="sg__bar" role="progressbar" aria-label="Setup progress" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+          <div className="sg__bar-fill" style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+      {!collapsed && (
+        <div className="sg__steps">
+          {steps.map((s, i) => (
+            <SetupStep key={s.title} step={s} open={i === open} current={i === firstOpen}
+              onToggle={() => setOpen((o) => (o === i ? -1 : i))}
+              onAgent={agent ? () => agent.ask(s.agentPrompt) : null} agentBusy={!!agent?.busy} />
+          ))}
+        </div>
+      )}
+      {agent ? <AskAgent agent={agent} /> : null}
     </div>
   );
 }
 
-// One setup-guide row. Open: description + the step's action (primary while the
-// step is unfinished). Closed: just the title, which opens it.
-function SetupStep({ step, open, current, onOpen }) {
+// One setup-guide row: the step's icon, its title and what it's for, its status and a
+// chevron. Open, it shows the step's action (primary while unfinished) and, with the
+// agent on, Create with Agent.
+function SetupStep({ step, open, current, onToggle, onAgent, agentBusy }) {
   return (
-    <s-box padding="small" borderRadius="base" background={open ? 'subdued' : 'transparent'}>
-      <s-grid gridTemplateColumns="auto minmax(0, 1fr)" gap="small" alignItems="start">
-        <StepMark state={step.done ? 'done' : current ? 'active' : 'todo'} />
-        <s-stack gap="small-400">
-          {open ? (
-            <s-paragraph fontWeight="semibold">{step.title}</s-paragraph>
-          ) : (
-            <s-paragraph>
-              <s-link tone="neutral" onClick={onOpen}>{step.title}</s-link>
-            </s-paragraph>
-          )}
-          {open && (
-            <>
-              <s-paragraph fontSize="small" color="subdued">{step.desc}</s-paragraph>
-              <s-box paddingBlockStart="small-200">
-                <s-button variant={step.done ? undefined : 'primary'} onClick={step.action.onAction}>{step.action.content}</s-button>
-              </s-box>
-            </>
-          )}
-        </s-stack>
-      </s-grid>
-    </s-box>
+    <div className={`sg-step${open ? ' sg-step--open' : ''}`}>
+      <button type="button" className="sg-step__row" aria-expanded={open} onClick={onToggle}>
+        <span className="sg-step__icon">
+          <s-icon type={step.icon} />
+        </span>
+        <span className="sg-step__text">
+          <span className="sg-step__title">{step.title}</span>
+          <span className="sg-step__desc">{step.desc}</span>
+        </span>
+        <span className="sg-step__side">
+          <StepMark state={step.done ? 'done' : current ? 'active' : 'todo'} />
+          <s-icon type="chevron-down" color="subdued" />
+        </span>
+      </button>
+      {open && (
+        <div className="sg-step__actions">
+          <s-button variant={step.done ? undefined : 'primary'} onClick={step.action.onAction}>{step.action.content}</s-button>
+          {onAgent && !step.done ? (
+            <button type="button" className="sg-agent-btn" disabled={agentBusy} onClick={onAgent}>
+              <Sparkle />
+              Create with Agent
+            </button>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// The guide's last row: ask the agent anything; sending opens its panel with the question.
+function AskAgent({ agent }) {
+  const [text, setText] = useState('');
+  const send = () => {
+    const t = text.trim();
+    if (!t || agent.busy) return;
+    agent.ask(t);
+    setText('');
+  };
+  return (
+    <form className="sg-ask" onSubmit={(e) => { e.preventDefault(); send(); }}>
+      <Sparkle />
+      <input className="sg-ask__input" value={text} onChange={(e) => setText(e.target.value)}
+        placeholder="Ask Agent anything about your setup..." aria-label="Ask Agent anything about your setup" />
+      <button type="submit" className="sg-ask__send" aria-label="Send to Agent" disabled={!text.trim() || agent.busy}>
+        <s-icon type="arrow-up" />
+      </button>
+    </form>
+  );
+}
+
+function Sparkle() {
+  return (
+    <svg className="sg-sparkle" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M8 1.5l1.35 3.65L13 6.5 9.35 7.85 8 11.5 6.65 7.85 3 6.5l3.65-1.35L8 1.5z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+      <path d="M12.5 10.5l.55 1.45 1.45.55-1.45.55-.55 1.45-.55-1.45-1.45-.55 1.45-.55.55-1.45z" fill="currentColor" />
+    </svg>
   );
 }
 
 function StepMark({ state }) {
   if (state === 'done') {
     return (
-      <svg width="20" height="20" viewBox="0 0 20 20" aria-label="Done" style={{ flexShrink: 0 }}>
+      <svg width="16" height="16" viewBox="0 0 20 20" aria-label="Done" style={{ flexShrink: 0 }}>
         <circle cx="10" cy="10" r="10" fill="var(--p-color-bg-fill-success, #29845a)" />
         <path d="M6 10.4l2.6 2.6L14 7.6" stroke="#fff" strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
     );
   }
-  const stroke = state === 'active' ? 'var(--p-color-icon, #4a4a4a)' : 'var(--p-color-border-secondary, #c7c7c7)';
+  const stroke = state === 'active' ? 'var(--p-color-icon-secondary, #8a8a8a)' : 'var(--p-color-border-secondary, #b5b5b5)';
   return (
-    <svg width="20" height="20" viewBox="0 0 20 20" aria-label="Not done" style={{ flexShrink: 0 }}>
-      <circle cx="10" cy="10" r="8.75" stroke={stroke} strokeWidth="1.5" fill="none" strokeDasharray={state === 'todo' ? '3 3' : undefined} />
+    <svg width="16" height="16" viewBox="0 0 20 20" aria-label="Not done" style={{ flexShrink: 0 }}>
+      <circle cx="10" cy="10" r="8.5" stroke={stroke} strokeWidth="1.5" fill="none" strokeDasharray={state === 'todo' ? '2.6 2.6' : undefined} />
     </svg>
   );
 }

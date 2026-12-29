@@ -4,11 +4,12 @@
 // new one puts it in force: Active, or Scheduled until its start date.
 //   Proposed  — sent to the buyer to approve (a contract with Buyer must approve this
 //               contract ticked in its editor, `approval`): nothing of it applies. The buyer
-//               answers it from their B2B Portal — Approve, or Request changes
-//               (buyerEvents.js); once they approve its version, the merchant
-//               activates it (Active, or Scheduled until its start date). Saved
-//               again, it goes back to them as a new version. Its start date passing
-//               first, it expires.
+//               answers it from their B2B Portal — Approve, or Decline: for a revised
+//               offer (a request for changes) or because they don't want it (a request
+//               to cancel it, which the merchant accepts or declines) (buyerEvents.js);
+//               approved, it's activated (Active, or Scheduled until its start date).
+//               Sent again, it keeps its version: each send stays in its version
+//               history. Its start date passing first, it expires.
 //   Scheduled — saved with a start date still to come; applied on that date —
 //               unless its buyers' request to cancel it is still open then: it
 //               expires instead. One saved with Buyer must approve keeps the
@@ -115,12 +116,40 @@ export const datesOverlap = (a, b) =>
 export const liveStatus = (ag) => (ag.startDate && ag.startDate > TODAY ? 'Scheduled' : 'Active');
 // `between` joins the two dates: " – " by default, " to " where the copy says so
 // (the contract viewer).
-export function agreementDatesLabel(ag, between = ' – ') {
-  if (!ag.startDate) return ag.endDate ? `Until ${fmtDay(ag.endDate)}` : 'No dates';
-  return ag.endDate ? `${fmtDay(ag.startDate)}${between}${fmtDay(ag.endDate)}` : `From ${fmtDay(ag.startDate)}, no end date`;
+// `times`: with its start and end times ("Jul 1, 2026, 2:00 PM to Jun 30, 2027, 11:59 PM").
+export function agreementDatesLabel(ag, between = ' – ', times = false) {
+  const on = (d, t) => `${fmtDay(d)}${times ? `, ${t}` : ''}`;
+  if (!ag.startDate) return ag.endDate ? `Until ${on(ag.endDate, endTimeOf(ag))}` : 'No dates';
+  return ag.endDate ? `${on(ag.startDate, startTimeOf(ag))}${between}${on(ag.endDate, endTimeOf(ag))}` : `From ${on(ag.startDate, startTimeOf(ag))}, no end date`;
+}
+// Its dates as What changed compares two versions (portalContracts.js versionReader, the
+// B2B Portal's portal.js): [before, now], or null when they're the same — with their
+// times when those changed (a time alone changed reads too).
+export function datesChange(prev, next) {
+  const times = startTimeOf(prev) !== startTimeOf(next) || (!!(prev.endDate || next.endDate) && endTimeOf(prev) !== endTimeOf(next));
+  const before = agreementDatesLabel(prev, ' to ', times);
+  const now = agreementDatesLabel(next, ' to ', times);
+  return before === now ? null : [before, now];
+}
+// A pricing's priority as What changed reads a change of it (its own line, before the
+// pricing's other lines): it decides which of the contract's pricings applies to a
+// product more than one covers. Null when it's the same (or it isn't a pricing's).
+export const priorityChange = (was, now) =>
+  was?.priority != null && now?.priority != null && was.priority !== now.priority
+    ? { section: null, text: 'Priority', note: null, before: String(was.priority), value: String(now.priority), change: 'Changed' }
+    : null;
+// A contract proposal sent again (a revised offer): its latest send and the one before
+// it, each with its snapshot (their What changed in the B2B Portal) — or null when it
+// was sent once (or sent again before sends were kept on their own).
+export function revisedOffer(ag) {
+  if (ag?.status !== 'Proposed') return null;
+  const sends = (ag.history || []).filter((h) => h.version === ag.version && !h.unapproved && h.snapshot && /^Sent to buyer/.test(h.note || ''));
+  return sends.length > 1 ? { latest: sends[0], previous: sends[1] } : null;
 }
 
-export const PAST_STATUSES = ['Expired', 'Ended', 'Cancelled'];
+// Declined: a proposal its buyers declined for good on their own (a rule since dropped:
+// now they ask the seller to cancel it) — kept read-only like the rest.
+export const PAST_STATUSES = ['Expired', 'Ended', 'Cancelled', 'Declined'];
 // A contract that's over stays in its buyers' B2B Portal (read-only, with how it ended)
 // when they approved it at least once, or it was in force (Active) before it ended — a
 // proposal never approved, or one cancelled (or replaced) before it started that nobody
@@ -142,7 +171,7 @@ export const responseKey = (r) => (r ? [r.version, ...(r.revision ? [`r${r.revis
 // merchant (their request for changes, or to cancel it) — answered, the next can open
 // (canEndAgreement, sellerBusyOf; in the B2B Portal, a new version waiting disables
 // Request adjustment on the contract they approved: they answer the new version —
-// Approve, Request changes, or Decline it, keeping the one they approved).
+// Approve, or Decline it, keeping the one they approved).
 // Any of its buyers at a location it applies to can answer it, so answers can cross: the first approval of a version settles it — it's approved, whatever came
 // before or after — and an approval answers no request: requests for changes (or to
 // cancel it) stay open until the merchant answers them (declines them, or sends it
@@ -189,8 +218,9 @@ export function changeRequestBatch(ag) {
 }
 // The ones still waiting for the seller (none once they declined them).
 export const openChangeRequests = (ag) => (declineOf(ag) ? [] : changeRequestBatch(ag));
-// The buyers' open request to cancel a contract that hasn't started (Proposed or
-// Scheduled; Request cancellation in their B2B Portal, with why): their latest answer
+// The buyers' open request to cancel a contract that hasn't started (Proposed: Decline ·
+// I don't want this contract; Scheduled: Request cancellation — in their B2B Portal,
+// with why): their latest answer
 // to its version, when it's that and the merchant hasn't declined it — or null. While
 // it's open, the merchant cancels the contract (Cancel contract) or rejects the request
 // (Decline request); nothing else.
@@ -224,10 +254,11 @@ export function changesToAnswer(ag) {
   const asked = pendingVersionOf(ag) || ag;
   return proposalState(asked) === 'changes' || liveChangeRequestOf(asked) ? openChangeRequests(asked) : [];
 }
-// Delete contract, while it hasn't started (Scheduled or Proposed). Never one saved
-// with Buyer must approve, before or after it's cancelled. A Draft (saved, never
-// activated or sent) always.
-export const canDeleteAgreement = (ag) => ag?.status === 'Draft' || ((ag?.status === 'Scheduled' || ag?.status === 'Proposed') && !ag.approval);
+// Delete contract: only one that never took effect — a Draft (saved, never activated or
+// sent), or one cancelled before it started (Cancelled), with or without Buyer must
+// approve (Cancel contract first: a Scheduled one isn't deleted). One that ran (Active
+// at some point) never is, however it ended.
+export const canDeleteAgreement = (ag) => ag?.status === 'Draft' || ag?.status === 'Cancelled';
 // Cancel contract: only while its buyers' request to cancel it is open — it's
 // Cancelled right away (kept as history) and leaves their B2B Portal.
 export const canCancelAgreement = (ag) => !!cancelRequestOf(ag);
@@ -313,27 +344,48 @@ const pickPending = (x) => Object.fromEntries(PENDING_FIELDS.filter((k) => k in 
 // and revision) — the buyers' answers, declines and seller updates are the contract's.
 // Null when there's none.
 export const pendingVersionOf = (ag) =>
-  isLive(ag) && ag.pending ? { ...ag, ...ag.pending.draft, status: 'Proposed', version: ag.pending.version || (ag.version || 0) + 1, revision: ag.pending.revision || 0 } : null;
-// The number the next version sent or saved gets: every one has its own, so after one
-// its buyers declined (or that expired), the next is a new number — version 2 declined,
-// version 3 sent. The version in force goes from 1 to 3 then.
-export const nextVersionNumber = (ag) =>
-  Math.max(ag?.version || 0, ...(ag?.history || []).map((h) => h.version || 0), ...(ag?.buyerResponses || []).map((r) => r.version || 0), ag?.pending?.version || 0) + 1;
+  isLive(ag) && ag.pending
+    ? { ...ag, ...ag.pending.draft, addedWhileWaiting: ag.pending.addedWhileWaiting, extension: !!ag.pending.extension, status: 'Proposed', version: ag.pending.version || (ag.version || 0) + 1, revision: ag.pending.revision || 0 }
+    : null;
+// The number the next version sent or saved gets: the one after the version in use. A
+// version its buyers declined isn't one — sent again, it keeps its number (a new
+// revision, nextRevisionOf), so the numbers run on: version 2 declined, version 2 sent
+// again, approved — the version in use goes from 1 to 2. (Ones declined before this
+// rule kept their own numbers; the Version history shows their sends under the version
+// that came after them.)
+export const nextVersionNumber = (ag) => ag?.pending?.version || (ag?.version || 0) + 1;
+// The revision a version sent to its buyers gets: one past every send of that number so
+// far (its Version history), their answers to it and the seller's updates — so their
+// answers to an earlier send of it (a decline) don't count for this one (answersTo).
+const nextRevisionOf = (ag, version) =>
+  Math.max(
+    0,
+    ...(ag.history || []).filter((h) => h.version === version && h.unapproved === 'sent').map((h) => (h.revision || 0) + 1),
+    ...(ag.buyerResponses || []).filter((r) => r.version === version).map((r) => (r.revision || 0) + 1),
+    ...(ag.sellerUpdates || []).filter((u) => u.version === version).map((u) => (u.revision || 0) + 1),
+  );
 // The contract editor opened on it: the waiting version, as last sent.
 export const pendingDraft = (ag) => (ag?.pending ? { ...copyOf(ag), ...copyOf(ag.pending.draft) } : copyOf(ag));
 // Send to buyer on an Active contract (mutates `ag`): `draft` and `staged` become the
 // version waiting for its buyers. Sent again, the change goes in its Activities log
 // (`sellerUpdates`) as a new revision; their answers so far no longer count. `before`:
 // the db as it was, `db` with `staged` in place.
-export function sendPendingVersion(ag, draft, staged, db, before) {
+// `extension`: sent from Extend (an extension — not the end date changed with Save): it
+// says so (`pending.extension`, its Version history entry), for its emails and its
+// Expired line.
+export function sendPendingVersion(ag, draft, staged, db, before, { extension = false } = {}) {
   // One thing at a time: none is sent while one waits for its buyers.
   if (ag.pending) return;
   // On the app's day, as the buyers' answers and the seller's other steps are stamped.
   const at = nowOnToday();
-  // `version`: its own number (nextVersionNumber); `sentAt`: when it went to the buyers
-  // (the B2B Portal lists the newest first).
-  ag.pending = { draft: pickPending(draft), staged: copyOf(staged || noStagedTerms()), version: nextVersionNumber(ag), revision: 0, sentAt: at };
+  // `version`: the next number (nextVersionNumber) — one declined, sent again, keeps
+  // its number with a new revision (nextRevisionOf); `sentAt`: when it went to the
+  // buyers (the B2B Portal lists the newest first).
+  const version = nextVersionNumber(ag);
+  ag.pending = { draft: pickPending(draft), staged: copyOf(staged || noStagedTerms()), version, revision: nextRevisionOf(ag, version), sentAt: at };
+  if (extension) ag.pending.extension = true;
   logSentVersion(ag, agreementChanges(ag, draft, db, before), db);
+  if (extension) ag.history = (ag.history || []).map((h) => (h.unapproved === 'sent' && h.sentAt === at ? { ...h, extension: true } : h));
   ag.updatedAt = at;
 }
 // The version waiting for its buyers is in its version history before they approve it
@@ -343,9 +395,11 @@ export function sendPendingVersion(ag, draft, staged, db, before) {
 // expired, a line says so under its number (closeVersion); the entry stays. `changes`:
 // against the version in force. Mutates `ag`.
 function logSentVersion(ag, changes, db) {
+  // A version withdrawn before (withdrawVersion): an answer to it no longer counts.
+  delete ag.withdrawn;
   const v = pendingVersionOf(ag);
   const note = `Sent to buyer${changes && changes !== 'No changes to terms' ? ` · ${changes}` : ''}`;
-  ag.history = [{ version: v.version, date: TODAY, note, unapproved: 'sent', sentAt: ag.pending.sentAt, snapshot: snapshotTerms(db, v) }, ...(ag.history || [])];
+  ag.history = [{ version: v.version, revision: v.revision, date: TODAY, note, unapproved: 'sent', sentAt: ag.pending.sentAt, snapshot: snapshotTerms(db, v) }, ...(ag.history || [])];
 }
 // New pricing and limits of the waiting version whose ids something else took since
 // it was sent get new ones (mutates `terms` and `staged`).
@@ -373,12 +427,23 @@ function applyPendingVersion(db, ag, r) {
   const number = pendingVersionOf(ag).version;
   const staged = copyOf(ag.pending.staged || noStagedTerms());
   const fields = copyOf(ag.pending.draft);
+  // Locations that moved to another contract since it was sent don't come back with it
+  // (`movedAway`, moveOut) — sent on all locations, it now lists the others (not the ones
+  // added meanwhile: settleAddedWhileWaiting works those out).
+  const gone = ag.pending.movedAway || [];
+  const held = (ag.pending.addedWhileWaiting || []).filter((id) => !gone.includes(id));
+  if (gone.length) {
+    const all = (companyOf(db, ag)?.locations || []).map((l) => l.id).filter((id) => !held.includes(id));
+    fields.locationIds = (fields.locationIds || all).filter((id) => !gone.includes(id));
+  }
   freshPendingIds(db, ag, fields.terms, staged);
   // The lists as they were (saveStagedTerms replaces their entries), for what changed.
   const was = { ...db, policies: [...(db.policies || [])], limits: [...(db.limits || [])] };
   const draft = { ...copyOf(ag), ...fields, status: 'Active', revision: ag.pending.revision || 0 };
   delete draft.pending;
   db.agreements = db.agreements.map((a) => (a.id === ag.id ? draft : a));
+  // Locations added while it waited: worked out again now.
+  settleAddedWhileWaiting(db, draft, held);
   saveStagedTerms(db, draft, staged);
   const changes = agreementChanges(ag, draft, db, was);
   const also = changes === 'No changes to terms' ? '' : ` · ${changes}`;
@@ -431,16 +496,20 @@ export function buyerActionOf(ag) {
 //   approve: a proposal (Proposed, not expired) or the new version waiting for them —
 //     not while a request of the company's on it is with the seller;
 //   decline: the new version waiting for them (it closes; they keep the one they approved);
-//   changes: a proposal, or a Scheduled or Active one they approved (saved with Buyer
-//     must approve) — not while a new version, a request to cancel it or the seller's
-//     request to end it waits;
-//   cancel: the same, with why — not while their request for changes waits;
+//   changes: a proposal (Decline · Send me a revised offer), or a Scheduled or Active one
+//     they approved (saved with Buyer must approve) — not while a new version, a request
+//     to cancel it or the seller's request to end it waits;
+//   cancel: the same, with why (a proposal: Decline · I don't want this contract) — the
+//     seller cancels it, or declines their request; not while their request for changes
+//     waits;
 //   end-approve, end-decline: the seller's request to end an Active one (`requestAt`
 //     naming it).
 // `ag`: the contract, `body` { version, revision, requestAt }, `today` 'YYYY-MM-DD'.
 // → { asked } (the contract, or its version waiting for them) or { status, error }.
 export function contractAnswer(ag, kind, body, today) {
   const no = (status, error) => ({ status, error });
+  // Withdrawn by the seller before they answered (withdrawProposal): nothing to answer.
+  if (ag.status === 'Draft' && ag.withdrawnProposal) return no(409, 'The seller withdrew this contract. Reload to see where it stands.');
   const pending = pendingVersionOf(ag);
   // A waiting version keeps waiting until the contract's end date (a Scheduled one's
   // version approved meanwhile starts, then it waits as an Active one's).
@@ -465,6 +534,8 @@ export function contractAnswer(ag, kind, body, today) {
   }
   if (kind === 'approve' || kind === 'decline') {
     const asked = stillWaiting ? pending : kind === 'approve' && ag.status === 'Proposed' && !expired ? ag : null;
+    // The version they see was withdrawn by the seller (withdrawVersion).
+    if (!asked && !pending && ag.withdrawn && Number(body.version) === ag.withdrawn.version) return no(409, `The seller withdrew version ${ag.withdrawn.version}. Reload to see where it stands.`);
     if (!asked) return no(expired ? 409 : 404, expired ? 'This proposal has expired' : 'This contract isn’t waiting for your answer');
     const stale = sameVersion(asked);
     if (stale) return stale;
@@ -538,8 +609,16 @@ export function activateApproved(db) {
       // The first approval of its version, whatever else its buyers sent (approvalOf).
       const r = approvalOf(ag);
       if (!r || (ag.startDate && r.at && r.at > ag.startDate)) return;
-      handOver(db, ag, false);
+      // Locations added while it waited: worked out again now.
+      settleAddedWhileWaiting(db, ag, ag.addedWhileWaiting);
       const later = liveStatus(ag) === 'Scheduled';
+      // Approved on its start date, after one saved after it started there: that one keeps
+      // those locations (yieldToLaterStarts); left with none, it ends.
+      if (!later && yieldToLaterStarts(db, ag, r)) {
+        any = true;
+        return;
+      }
+      handOver(db, ag, false);
       if (later) ag.status = 'Scheduled';
       else takeEffect(db, ag);
       ag.history = [{ version: ag.version, date: r.at || TODAY, note: later ? `Approved by buyer, starts ${fmtDay(ag.startDate)}` : 'Approved by buyer, activated' }, ...(ag.history || [])];
@@ -580,27 +659,165 @@ export function activateApproved(db) {
     });
   return any;
 }
+// A proposal approved on its start date (`r`: the approval) — its last day to be approved,
+// so it runs from then — where a contract that starts later than it, or the same day and
+// was saved after it, already runs at some of its locations: those stay with that one, as
+// they would have had it been approved in time (the one that starts later runs there; the
+// same day, the one saved last: takeEffect). It keeps the others. Left with none, it ends
+// before it started ("Replaced by …"): whether it did. Mutates `db`.
+function yieldToLaterStarts(db, ag, r) {
+  const c = companyOf(db, ag);
+  if (!c) return false;
+  const order = (x) => (db.agreements || []).indexOf(x);
+  const winners = activeAgreements(db, ag.companyId).filter(
+    (old) => old.id !== ag.id && (String(old.startDate) > String(ag.startDate) || (old.startDate === ag.startDate && order(old) > order(ag))) && overlaps(c, ag, old),
+  );
+  if (!winners.length) return false;
+  const kept = scopeLocations(c, ag).filter((l) => !winners.some((w) => appliesAt(c, w, l.id)));
+  const date = r.at || TODAY;
+  if (kept.length) {
+    // Its history says where the others stay: "Hanoi stays in CT-3".
+    const lines = winners.map((w) => `${namesOf(sharedLocations(c, ag, w))} stays in ${w.number}`);
+    ag.locationIds = kept.map((l) => l.id);
+    logLocations(ag, lines.join(' · '), date);
+    return false;
+  }
+  ag.history = [{ version: ag.version, date, note: 'Approved by buyer' }, ...(ag.history || [])];
+  closeAgreement(db, ag, 'Ended', `Replaced by ${joinAnd(winners.map((w) => w.number))} before it started`, date);
+  return true;
+}
 // Its buyers declined the new version waiting for them (`r`, with their message if any):
 // it closes, and the version they approved stays — in force, or still starting on its
 // date (an extension declined: it ends on its end date). Its version history says so
 // ("Version 2 · Declined by buyer"); the version as sent stays there
-// (logSentVersion), and the contract editor opens on it (editorStartOf). The next
-// version sent gets a new number (nextVersionNumber). Mutates `ag`.
+// (logSentVersion), and the contract editor opens on it (editorStartOf). Sent again,
+// it keeps its number (nextVersionNumber). Mutates `ag`.
 function declineVersion(ag, r) {
   closeVersion(ag, r.at || TODAY, 'Declined by buyer', 'declined');
 }
 // The new version waiting for its buyers closes, with a line under its number in its
-// version history (`unapproved`: 'declined' or 'expired').
-function closeVersion(ag, date, note, outcome) {
+// version history (`unapproved`: 'declined', 'expired' or 'withdrawn').
+function closeVersion(ag, date, note, outcome, extra = {}) {
   const v = pendingVersionOf(ag).version;
   delete ag.pending;
-  ag.history = [{ version: v, date, note, unapproved: outcome }, ...(ag.history || [])];
+  ag.history = [{ version: v, date, note, unapproved: outcome, ...extra }, ...(ag.history || [])];
 }
+// Withdraw a proposal: the merchant takes back a contract sent to its buyers (Proposed)
+// before they answer it — not while a request of theirs waits, nor once they approved it
+// (one thing at a time). It goes back to Draft: out of their B2B Portal, editable, and it
+// can be deleted. It's still that proposal (`withdrawnProposal` { at, revision }): version
+// 1 — sent again, a new send of it (logProposalUpdate) — and Buyer must approve stays on.
+// Its Version history marks that send Withdrawn (`proposalWithdrawn`). Locations added to
+// the company while it waited are ticked in it when its auto-apply is on (as in any
+// Draft: joinLaterLocations). No email. `time`: when. Mutates `db`; whether it did.
+// What was sent stays with it (`withdrawnProposal.sent`: its fields, the locations added
+// while it waited, the company's locations then): an answer its buyers sent before it was
+// withdrawn still counts (restoreWithdrawn).
+export function withdrawProposal(db, ag, time) {
+  if (ag?.status !== 'Proposed' || proposalState(ag) !== 'waiting') return false;
+  const c = companyOf(db, ag);
+  const held = (ag.addedWhileWaiting || []).filter((id) => (c?.locations || []).some((l) => l.id === id));
+  const sent = { fields: { ...pickPending(ag), companyId: ag.companyId }, added: held, locations: (c?.locations || []).map((l) => l.id) };
+  delete ag.addedWhileWaiting;
+  if (held.length) {
+    if (c.autoAddLocations && addsLaterLocations(ag)) {
+      if (ag.locationIds) ag.locationIds = [...ag.locationIds, ...held];
+    } else if (!ag.locationIds) ag.locationIds = c.locations.map((l) => l.id).filter((id) => !held.includes(id));
+  }
+  ag.status = 'Draft';
+  ag.withdrawnProposal = { at: time, revision: ag.revision || 0, sent };
+  ag.updatedAt = new Date().toISOString();
+  ag.history = [{ version: ag.version, revision: ag.revision || 0, date: String(time).slice(0, 10), note: 'Withdrawn by seller', proposalWithdrawn: true }, ...(ag.history || [])];
+  return true;
+}
+// Withdraw version N: the merchant takes back the new version waiting for its buyers
+// before they answer it (`time`: when). It closes — Withdrawn in its version history,
+// "Withdrawn by seller" in their Activities log — and the version they approved stays (in
+// force, or still starting on its date); the contract editor opens on it as sent, and
+// sent again it keeps its number (nextVersionNumber). It's kept (`withdrawn`) so an
+// answer they sent before it was withdrawn still settles it (restoreWithdrawn), as an
+// answer to an end request sent before it was withdrawn does. Mutates `ag`; whether it
+// did.
+export function withdrawVersion(ag, time) {
+  const v = pendingVersionOf(ag);
+  if (!v) return false;
+  ag.withdrawn = { pending: copyOf(ag.pending), version: v.version, revision: v.revision || 0, at: time };
+  closeVersion(ag, String(time).slice(0, 10), 'Withdrawn by seller', 'withdrawn', { withdrawnAt: time });
+  return true;
+}
+// Their answer to the version the merchant withdrew (`answer`: Approve or Decline, for
+// that send), sent before it was withdrawn (`time` before `withdrawn.at`; an admin page
+// that hadn't seen it yet): the version waits for them again — its Withdrawn line goes —
+// so their answer settles it as it would have (contractAnswer, activateApproved). Not
+// once the merchant sent a version since (logSentVersion forgets the withdrawn one).
+// Mutates `ag`; whether it did.
+export function restoreWithdrawn(ag, answer, time, db = null) {
+  // A proposal withdrawn to a Draft (withdrawProposal), answered before that: it's that
+  // proposal again, as it was sent — what the merchant changed in the Draft since is
+  // dropped. Locations added to the company since it was sent wait for the answer, as
+  // they did while it waited (addedWhileWaiting).
+  const p = ag?.withdrawnProposal;
+  if (p && ag.status === 'Draft') {
+    if (!['approve', 'decline', 'changes', 'cancel'].includes(answer?.kind)) return false;
+    if (Number(answer.version) !== ag.version || Number(answer.revision || 0) !== p.revision || !(time && String(time) < String(p.at))) return false;
+    const now = ((db && companyOf(db, ag))?.locations || []).map((l) => l.id);
+    Object.assign(ag, copyOf(p.sent.fields));
+    const added = [...new Set([...p.sent.added, ...now.filter((id) => !p.sent.locations.includes(id))])].filter((id) => now.includes(id));
+    if (added.length) {
+      ag.addedWhileWaiting = added;
+      if (ag.locationIds) ag.locationIds = ag.locationIds.filter((id) => !added.includes(id));
+    }
+    delete ag.unsent;
+    delete ag.withdrawnProposal;
+    ag.status = 'Proposed';
+    ag.history = (ag.history || []).filter((h) => !(h.proposalWithdrawn && h.version === ag.version && (h.revision || 0) === p.revision));
+    return true;
+  }
+  const w = ag?.withdrawn;
+  if (!w || ag.pending || !isLive(ag) || (answer?.kind !== 'approve' && answer?.kind !== 'decline')) return false;
+  if (Number(answer.version) !== w.version || Number(answer.revision || 0) !== w.revision || !(time && String(time) < String(w.at))) return false;
+  if (nextVersionNumber(ag) !== w.version) return false;
+  ag.pending = copyOf(w.pending);
+  ag.history = (ag.history || []).filter((h) => !(h.unapproved === 'withdrawn' && h.withdrawnAt === w.at));
+  delete ag.withdrawn;
+  return true;
+}
+// The versions the merchant withdrew, for its buyers' Activities log ("Withdrawn by
+// seller"): [{ version, at }], `at` when.
+export const withdrawalsOf = (ag) =>
+  (ag?.history || []).filter((h) => h.unapproved === 'withdrawn').map((h) => ({ version: h.version, at: h.withdrawnAt || h.date }));
 // Their latest decline of a new version, while no other is waiting: the response
 // ({ version, at, message, buyer }), or null — the contract page says so.
 export function versionDeclinedOf(ag) {
   if (!isLive(ag) || ag.pending) return null;
+  // Withdrawn by the merchant since (or expired): not theirs to say.
+  const closed = (ag.history || []).find((h) => h.unapproved && h.unapproved !== 'sent');
+  if (closed && closed.unapproved !== 'declined') return null;
   return [...(ag.buyerResponses || [])].reverse().find((r) => r.kind === 'decline' && r.version > (ag.version || 1)) || null;
+}
+// A send its buyers declined is closed: it isn't sent again as it was. The sends of the
+// number about to go to them (a proposal's version, or the next version of a Scheduled or
+// Active one: nextVersionNumber) its buyers answered with Decline — or, a proposal (or a
+// version waiting for them), with a request for changes or to cancel it — newest first.
+// One the merchant withdrew before they answered isn't one: it can be sent again as it was.
+function declinedSends(ag) {
+  // A proposal withdrawn to a Draft (withdrawProposal) is still that proposal's version.
+  const version = ag.status === 'Proposed' || ag.withdrawnProposal ? ag.version : nextVersionNumber(ag);
+  const declined = (h) =>
+    (ag.buyerResponses || []).some((r) => r.version === h.version && (r.revision || 0) === (h.revision || 0) && ['decline', 'changes', 'cancel'].includes(r.kind));
+  return (ag.history || []).filter((h) => h.snapshot && h.version === version && (h.unapproved === 'sent' || /^Sent to buyer/.test(h.note || '')) && declined(h));
+}
+// The send its buyers declined (declinedSends) that `draft` is the same as — name, dates,
+// locations and terms — or null: Send to buyer (and Extend) wait for a change. `db`: with
+// the draft's own pricing and limits (the editor's staged ones); `base`: without them.
+export function declinedSendOf(ag, draft, db, base = db) {
+  if (!ag?.approval) return null;
+  return (
+    declinedSends(ag).find((h) => {
+      const sent = draftFromEntry(ag, h);
+      return sameAgreement(sent.draft, draft, db, withStagedTerms(base, sent.staged));
+    }) || null
+  );
 }
 // What the merchant waits on before opening anything else on a contract saved with Buyer
 // must approve (one thing at a time): their request (for changes, or to cancel it), a
@@ -700,13 +917,29 @@ export function overlapHandover(db, ag, started) {
 }
 // A contract its buyers approved (saved with Buyer must approve) isn't ended or changed
 // without them — End contract asks them, a change goes to them as a new version. So
-// saving or sending one that would newly take its locations over (overlapHandover) is
-// blocked: those overlaps, [] for none. `saved`: the contract as it is (its own
+// saving one that would newly take its locations over (overlapHandover) without Buyer
+// must approve is blocked (with it, it goes to them: approving it, they approve the
+// takeover): those overlaps, [] for none. `saved`: the contract as it is (its own
 // overlaps from before don't count again); `started`: as overlapHandover's.
 export function approvedTakeovers(db, ag, saved, started) {
   const was = saved && isLive(saved) ? overlapHandover(db, saved, started) : [];
   const same = (h, x) => x.old.id === h.old.id && x.from === h.from && h.shared.every((l) => x.shared.some((y) => y.id === l.id));
   return overlapHandover(db, ag, started).filter((h) => h.old.approval && h.old.id !== ag.id && !was.some((x) => same(h, x)));
+}
+// A location joining a contract (auto-apply) or leaving it (another one takes it over)
+// isn't a new version: the version stays what was saved or what its buyers approved. It's
+// a line in its history under the version in use (`location: true`): "Added HaiPhong",
+// "Hanoi moved to CT-1002". Mutates `ag`.
+function logLocations(ag, note, date = TODAY) {
+  ag.updatedAt = new Date().toISOString();
+  ag.history = [{ version: ag.version, date, note, location: true }, ...(ag.history || [])];
+}
+// `moved` (locations) left `old` for `to`. A version of it waiting for its buyers keeps
+// what it was sent with, but they don't come back with it (`movedAway`: applyPendingVersion
+// leaves them out). Mutates `old`.
+function moveOut(old, moved, to, date = TODAY) {
+  logLocations(old, `${namesOf(moved)} moved to ${to.number}`, date);
+  if (old.pending) old.pending.movedAway = [...new Set([...(old.pending.movedAway || []), ...moved.map((l) => l.id)])];
 }
 // Saving it over them, before its own terms go on (mutates `db`): what happens today
 // — an Active one it replaces right away. A later start date is takeEffect's, on that
@@ -727,7 +960,7 @@ export function handOver(db, ag, started) {
     unapplyAgreement(db, old);
     old.locationIds = kept.map((l) => l.id);
     applyAgreement(db, old);
-    addVersion(db, old, `${namesOf(shared)} moved to ${ag.number}`);
+    moveOut(old, shared, ag);
   });
 }
 
@@ -779,7 +1012,7 @@ export function newAgreement(db, company) {
     companyId: company?.id || '',
     locationIds: null, // null = all locations; array = only those
     // "Automatically apply this contract to locations added later" (from Shopify or
-    // by hand): on by default for all locations, off for some.
+    // by hand): on by default, whatever locations it applies to.
     applyLater: true,
     // Buyer must approve this contract: it goes to the company's buyers first
     // (Proposed), and is activated once they approve it. Off by default; saved on, it
@@ -898,6 +1131,16 @@ export function dropOwnTerms(db, ag, keep = termIds(ag)) {
   db.policies = (db.policies || []).filter((p) => !gone(p));
   db.limits = (db.limits || []).filter((l) => !gone(l));
 }
+// A contract's own pricing and limits exist only with their contract: every flow that
+// removes a contract drops them (dropOwnTerms). Those left behind by a contract already
+// gone (a company deleted before that rule) are dropped on load. Mutates `db`.
+export function dropOrphanTerms(db) {
+  const live = new Set((db.agreements || []).map((a) => a.id));
+  const orphan = (x) => !!x.contractId && !live.has(x.contractId);
+  db.policies = (db.policies || []).filter((p) => !orphan(p));
+  db.limits = (db.limits || []).filter((l) => !orphan(l));
+  return db;
+}
 // The contract a pricing or limit is in (its own: one at most).
 export const contractOf = (db, id) => (db.agreements || []).find((a) => termIds(a).includes(id)) || null;
 // The seed's contracts share some pricing and limits: each gets its own copies, so
@@ -954,7 +1197,11 @@ export const expiringSoon = (ag, db) =>
 // Picking every location counts as all.
 function scopeLocationIds(company, ag) {
   const locs = company.locations || [];
-  return ag.locationIds && ag.locationIds.length < locs.length ? ag.locationIds : null;
+  // Sent on all locations and waiting for its buyers: not the ones added since
+  // (joinLaterLocations), until they approve it.
+  const waiting = ag.addedWhileWaiting || [];
+  const ids = ag.locationIds || (waiting.length ? locs.map((l) => l.id).filter((id) => !waiting.includes(id)) : null);
+  return ids && ids.length < locs.length ? ids : null;
 }
 const scopeLocations = (company, ag) => {
   const ids = scopeLocationIds(company, ag);
@@ -1073,16 +1320,28 @@ export function unapplyAgreement(db, ag) {
 // app): they join the company's contracts that apply to locations added later; the
 // others keep the locations they had (one on all locations now lists them). With
 // Auto-add locations off they join none, whatever the contracts say. A location is
-// in one contract at a time: of the Active ones they join only the one that started
-// last, and its terms apply right away, as a new version ("Added <location>"). They
-// join every Scheduled one too (a version each), and each takes them over when it
-// starts (takeEffect), even while the one before is still running; they don't go
-// back to it when that one ends (mutates `db`).
+// in one contract at a time: of the Active ones they join only one (laterWinner: one
+// saved with Buyer must approve first, then the one that started last), and its terms
+// apply right away, as a new version ("Added <location>"). They join every Scheduled
+// one too (a version each), and each takes them over when it starts (takeEffect),
+// even while the one before is still running; they don't go back to it when that one
+// ends — but not one without Buyer must approve that would take them from one saved
+// with it (as saving one can't: approvedTakeovers). A Draft has them ticked when its
+// auto-apply is on (the merchant can untick them). What was sent to buyers never changes: a Proposed
+// one (sent, not approved yet) and a new version waiting for them don't take them —
+// sent on all locations, it still covers only the ones it was sent with
+// (`addedWhileWaiting`, scopeLocationIds). Approved, they're worked out again
+// (settleAddedWhileWaiting). Mutates `db`.
 export function joinLaterLocations(db, c, locations) {
   if (!versionFlags().agreements) {
     c.locations = [...(c.locations || []), ...locations];
     return;
   }
+  const ids = locations.map((l) => l.id);
+  const hold = (x) => {
+    x.addedWhileWaiting = [...(x.addedWhileWaiting || []), ...ids];
+  };
+  (db.agreements || []).filter((a) => a.companyId === c.id && a.status === 'Proposed').forEach(hold);
   const open = (db.agreements || []).filter((a) => a.companyId === c.id && isLive(a));
   const active = open.filter((a) => a.status === 'Active');
   // Off first: one on all locations sits on the company's list, which the new
@@ -1091,24 +1350,76 @@ export function joinLaterLocations(db, c, locations) {
   const had = (c.locations || []).map((l) => l.id);
   c.locations = [...(c.locations || []), ...locations];
   const later = c.autoAddLocations ? open.filter(addsLaterLocations) : [];
-  // Same start date: the one saved last (contracts are listed in the order saved).
-  const newest = later
-    .filter((a) => a.status === 'Active')
-    .reduce((m, a) => (!m || String(a.startDate) >= String(m.startDate) ? a : m), null);
-  const joined = later.filter((a) => a.status === 'Scheduled' || a === newest);
+  const newest = laterWinner(later.filter((a) => a.status === 'Active'));
+  // One without Buyer must approve, Scheduled, would take them from one saved with it
+  // that holds them when it starts (takeEffect) — the Active one they join, or a
+  // Scheduled one starting no later, still running then: it doesn't take them.
+  const approvedFirst = (a) =>
+    [newest, ...later.filter((b) => b.status === 'Scheduled')].some((b) => b && b !== a && b.approval && String(b.startDate) <= String(a.startDate) && datesOverlap(b, a));
+  const joined = later.filter((a) => a === newest || (a.status === 'Scheduled' && (a.approval || !approvedFirst(a))));
+  // A Draft, as the merchant left its auto-apply: on (Auto-add locations on too), they're
+  // ticked in it — the merchant can untick them; off, one on all locations keeps the ones
+  // it had. Its saved changes (`unsent`, what its editor opens on) the same.
+  (db.agreements || [])
+    .filter((a) => a.companyId === c.id && a.status === 'Draft')
+    .forEach((a) => {
+      const takes = c.autoAddLocations && addsLaterLocations(a);
+      [a, a.unsent?.fields].filter(Boolean).forEach((x) => {
+        if (takes) {
+          if (x.locationIds) x.locationIds = [...x.locationIds, ...ids];
+        } else if (!x.locationIds) x.locationIds = had;
+      });
+    });
   open.forEach((a) => {
-    // A version waiting for its buyers (pendingVersionOf) gets the same locations.
-    const waiting = a.pending?.draft;
+    // A version waiting for its buyers (pendingVersionOf) stays as sent.
+    if (a.pending) hold(a.pending);
     if (joined.includes(a)) {
-      if (a.locationIds) a.locationIds = [...a.locationIds, ...locations.map((l) => l.id)];
-      if (waiting?.locationIds) waiting.locationIds = [...waiting.locationIds, ...locations.map((l) => l.id)];
-    } else {
-      if (!a.locationIds) a.locationIds = had;
-      if (waiting && !waiting.locationIds) waiting.locationIds = had;
-    }
+      if (a.locationIds) a.locationIds = [...a.locationIds, ...ids];
+    } else if (!a.locationIds) a.locationIds = had;
   });
   active.forEach((a) => applyAgreement(db, a));
-  joined.filter(isLive).forEach((a) => addVersion(db, a, `Added ${joinAnd(locations.map((l) => l.name))}`));
+  joined.filter(isLive).forEach((a) => logLocations(a, `Added ${joinAnd(locations.map((l) => l.name))}`));
+}
+// Of the Active contracts that take locations added later, the one they go to: one saved
+// with Buyer must approve before one without, then the one that started last; on the same
+// start date, the one saved last (contracts are listed in the order saved).
+function laterWinner(list) {
+  return list.reduce((m, a) => (!m || (!!a.approval === !!m.approval ? String(a.startDate) >= String(m.startDate) : !!a.approval) ? a : m), null);
+}
+// A proposal or a new version its buyers approved (`ag`, as it goes into force, in
+// `db.agreements`), with the locations added to its company while it waited for them
+// (`ids`): they're worked out again as if added now (joinLaterLocations). With Auto-add
+// locations on and the approved terms applying to locations added later, they join it
+// when it starts later (Scheduled), or when it's the Active one that started last; it
+// then takes them over from where they are (handOver, takeEffect). Otherwise it keeps
+// the locations it was sent with (mutates `ag`).
+export function settleAddedWhileWaiting(db, ag, ids) {
+  delete ag.addedWhileWaiting;
+  const c = (db.companies || []).find((x) => x.id === ag.companyId);
+  const added = (c?.locations || []).map((l) => l.id).filter((id) => (ids || []).includes(id));
+  if (!added.length) return;
+  const newest = laterWinner(
+    (db.agreements || []).filter((a) => a.companyId === c.id && (a.id === ag.id || (a.status === 'Active' && addsLaterLocations(a)))).map((a) => (a.id === ag.id ? ag : a)),
+  );
+  const takes = c.autoAddLocations && addsLaterLocations(ag) && (liveStatus(ag) === 'Scheduled' || newest === ag);
+  if (takes) {
+    if (ag.locationIds) ag.locationIds = [...ag.locationIds, ...added];
+  } else if (!ag.locationIds) ag.locationIds = c.locations.map((l) => l.id).filter((id) => !added.includes(id));
+}
+
+// The locations added to the company while a proposal, or a new version, waits for its
+// buyers that join it once they approve it (settleAddedWhileWaiting, as if approved now:
+// its auto-apply on, and it wins them) — the contract editor names them. [{ id, name }].
+export function heldLocations(db, ag) {
+  const proposal = ag?.status === 'Proposed';
+  const gone = proposal ? [] : ag?.pending?.movedAway || [];
+  const ids = ((proposal ? ag.addedWhileWaiting : ag?.pending?.addedWhileWaiting) || []).filter((id) => !gone.includes(id));
+  if (!ids.length) return [];
+  const view = proposal ? copyOf(ag) : { ...copyOf(ag), ...copyOf(ag.pending.draft) };
+  delete view.pending;
+  settleAddedWhileWaiting(db, view, ids);
+  const c = companyOf(db, ag);
+  return (c?.locations || []).filter((l) => ids.includes(l.id) && appliesAt(c, view, l.id));
 }
 
 // The companies and order limits as they'd be after taking `off` off its company
@@ -1329,17 +1640,24 @@ export function addVersion(db, ag, note, date = TODAY, version = (ag.version || 
   ag.history = [{ version: ag.version, date, note, snapshot: snapshotTerms(db, ag) }, ...(ag.history || [])];
 }
 // A change to a contract not activated yet (Proposed) — sent to its buyers again, or
-// activated with new terms: no new version. Its version takes the new terms (its
-// snapshot is taken again), the change goes in its Activities log (`sellerUpdates`
-// { version, revision, at, note } — the buyers see it in their B2B Portal), and it
-// gets a new revision: the buyers' answers so far no longer count
-// (answersTo). Mutates `ag`.
-export function logProposalUpdate(db, ag, note) {
+// activated with new terms: no new version. The change goes in its Activities log
+// (`sellerUpdates` { version, revision, at, note } — the buyers see it in their B2B
+// Portal), and it gets a new revision: the buyers' answers so far no longer count
+// (answersTo). Sent again (`sent`), the send joins its version history as its own entry
+// (Version history lists every send); activated, its version takes the new terms (its
+// snapshot is taken again). Mutates `ag`.
+export function logProposalUpdate(db, ag, note, sent = false) {
   ag.revision = (ag.revision || 0) + 1;
   ag.updatedAt = new Date().toISOString();
   ag.sellerUpdates = [...(ag.sellerUpdates || []), { version: ag.version, revision: ag.revision, at: nowOnToday(), note }];
   const snapshot = snapshotTerms(db, ag);
-  ag.history = (ag.history || []).map((h) => (h.version === ag.version && h.snapshot ? { ...h, snapshot } : h));
+  if (sent) {
+    ag.history = [{ version: ag.version, revision: ag.revision, date: TODAY, note: `Sent to buyer${note ? ` · ${note}` : ''}`, snapshot }, ...(ag.history || [])];
+    return;
+  }
+  // Activated: the latest send takes the new terms (earlier sends keep what they had).
+  const latest = versionEntry(ag, ag.version);
+  ag.history = (ag.history || []).map((h) => (h === latest ? { ...h, snapshot } : h));
 }
 // A version's latest entry with a snapshot — the one that made it (later ones of the
 // same version — started, expired, ended, declined — don't carry one); a number sent to
@@ -1351,7 +1669,7 @@ export const entryKey = (h) => [h.version, h.date, h.note, h.sentAt || ''].join(
 // A version its buyers didn't approve (logSentVersion), as its entry `h` reads: 'Waiting
 // for buyer', 'Declined', 'Expired' — or 'Sent to buyer' (approved since, its entry
 // above); null for a version that was in force.
-const OUTCOME = { declined: 'Declined', expired: 'Expired' };
+const OUTCOME = { declined: 'Declined', expired: 'Expired', withdrawn: 'Withdrawn' };
 export function unapprovedState(ag, h) {
   if (h?.unapproved !== 'sent') return null;
   const list = ag.history || [];
@@ -1459,7 +1777,7 @@ export function takeEffect(db, ag, date = TODAY) {
       unapplyAgreement(db, old);
       old.locationIds = kept.map((l) => l.id);
       applyAgreement(db, old);
-      addVersion(db, old, `${namesOf(moved)} moved to ${ag.number}`, date);
+      moveOut(old, moved, ag, date);
     });
   // Scheduled ones starting that day it was saved over (`takesOver`): it runs there —
   // one left with no locations ends before it started, one with others keeps those.
@@ -1470,7 +1788,7 @@ export function takeEffect(db, ag, date = TODAY) {
     if (!kept.length) return closeAgreement(db, old, 'Ended', `Replaced by ${ag.number} before it started`, date);
     const moved = sharedLocations(c, old, ag);
     old.locationIds = kept.map((l) => l.id);
-    addVersion(db, old, `${namesOf(moved)} moved to ${ag.number}`, date);
+    moveOut(old, moved, ag, date);
   });
   delete ag.takesOver;
   applyAgreement(db, ag);
@@ -1478,12 +1796,12 @@ export function takeEffect(db, ag, date = TODAY) {
 }
 
 // An Active contract's end date passed: "Expired", and what its buyers didn't approve
-// by then — "Expired · extension to Mar 31, 2027 not approved", "Expired · version 3 not
-// approved".
+// by then — "Expired · extension to Mar 31, 2027 not approved" (one sent from Extend),
+// "Expired · version 3 not approved".
 function expiredNote(ag) {
   const v = pendingVersionOf(ag);
   if (!v) return 'Expired';
-  return v.endDate !== ag.endDate && (!v.endDate || !ag.endDate || v.endDate > ag.endDate)
+  return v.extension
     ? `Expired · extension to ${v.endDate ? fmtDay(v.endDate) : 'no end date'} not approved`
     : `Expired · version ${v.version} not approved`;
 }

@@ -3,7 +3,6 @@ import { useStore } from '../store.jsx';
 import { LIMIT_KINDS, limitTargetsLabel, isLimitAssigned, isD2CLimit, limitOverlaps, limitState } from '../limits.js';
 import { LimitEditor, withCatalog, deleteLimitText } from '../components/LimitEditor.jsx';
 import { LimitOverlapMessage } from '../components/LimitOverlapList.jsx';
-import { EmptyBlock } from '../../shared/EmptyBlock.jsx';
 import { Modal, IndexFiltersBar, useWcId } from '../../shared/wc.jsx';
 import { CdPageHead, StatusDot } from '../components/companyLayout.jsx';
 import { fmtDay, isContractTerm } from '../agreements.js';
@@ -75,11 +74,17 @@ export function OrderLimits() {
       />
     );
   }
-  // "Create limit" opens the type chooser first; picking a card opens the editor.
-  if (chooserOpen) {
+  // A contract's own limit is only in its contract (edited in the contract editor).
+  const all = (state.db.limits || []).filter((l) => !isContractTerm(l));
+  // "Create limit" opens the type chooser first; picking a card opens the editor. With
+  // no limits yet the page is the chooser, its back the list's (Orders & rules, or the
+  // page it was opened from).
+  if (chooserOpen || !all.length) {
+    const listBack = all.length ? null : termsBack(state, dispatch, 'limits');
     return (
       <LimitTypeChooser
-        onBack={() => setChooserOpen(false)}
+        onBack={listBack ? listBack.onAction : () => setChooserOpen(false)}
+        backLabel={listBack ? listBack.label : undefined}
         onPick={(kind) => {
           setChooserOpen(false);
           dispatch({ type: 'OPEN_LIMIT_EDITOR', kind });
@@ -88,8 +93,6 @@ export function OrderLimits() {
     );
   }
 
-  // A contract's own limit is only in its contract (edited in the contract editor).
-  const all = (state.db.limits || []).filter((l) => !isContractTerm(l));
   const create = { content: 'Create limit', onAction: () => setChooserOpen(true) };
   // A list of Orders & rules: back to it (or to the company or location page it was
   // opened from). Run tests opens the order-limit test console (#/b2b/order-limit-tests).
@@ -109,21 +112,6 @@ export function OrderLimits() {
       }
     />
   );
-  if (!all.length) {
-    return (
-      <div className="cd-page">
-        {header}
-        <div className="cd-card">
-          <div className="cd-card__body">
-            <EmptyBlock heading="Set rules for what buyers can order" action={create}>
-              Require a minimum order, sell products in case packs, or review large orders before they go through. Apply a limit to B2B companies and locations, or to D2C wholesale customers.
-            </EmptyBlock>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   const q = search.trim().toLowerCase();
   const tabOf = (l) => (isD2CLimit(l) ? 'd2c' : 'b2b');
   const limits = all

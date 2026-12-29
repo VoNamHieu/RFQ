@@ -19,7 +19,7 @@
 // Each also carries `startDate`, `approval`, and its buyers' answers and the seller's
 // declines, raw (`buyerResponses`, `declines`), for the storefront to work out its
 // answer and Activities log (activitiesOf).
-import { activeAt, appliesAt, agreementScopeLabel, isLive, PAST_STATUSES, shownWhenOver, agreementDatesLabel, termSummary, termSettings, liveContractPricing, companyAfterAgreement, contractPricingAfter, fmtDay, responseKey, pendingVersionOf, withStagedTerms, lastUpdateOf, isContractTerm, openChangeRequests, latestRequestOf } from './agreements.js';
+import { activeAt, appliesAt, agreementScopeLabel, isLive, PAST_STATUSES, shownWhenOver, agreementDatesLabel, datesChange, priorityChange, revisedOffer, termSummary, termSettings, liveContractPricing, companyAfterAgreement, contractPricingAfter, fmtDay, responseKey, pendingVersionOf, withStagedTerms, withdrawalsOf, lastUpdateOf, isContractTerm, openChangeRequests, latestRequestOf } from './agreements.js';
 import { kindOf, baseInScope, policyPriceBreakdown, productVariants, resolveDetail, withContractPricing, companyBaseEntries, companyQuantityEntries, hasOwnSlot, basePriceableNow, TODAY } from './pricing.js';
 import { limitRules, locationLimits, limitKey } from './limits.js';
 import { money } from './format.js';
@@ -184,11 +184,9 @@ function limitCards(db, limits) {
   });
 }
 
-// Its Version history, newest first (portal.js contractHistory): [{version, date,
-// note, view}] — `view` that version as the admin's version view reads it from its
-// snapshot (name, status, dates, appliesTo, latest, groups, changed: what it changed
-// against the version before it, null on the first).
-function contractHistory(db, ag, company) {
+// How the B2B Portal reads a version's snapshot (portal.js versionReader): its terms
+// in groups, where it applies, and what it changed against another (`changedOf`).
+function versionReader(db, company) {
   const settingsOf = (config, isLimit) => termSettings(db, config, isLimit).filter((sec) => sec.label !== 'Buyer message');
   const configOf = (t, isLimit) => t.config || (isLimit ? db.limits || [] : db.policies || []).find((x) => x.id === t.id);
   const rowsOf = (items, isLimit) =>
@@ -235,19 +233,31 @@ function contractHistory(db, ag, company) {
     now.forEach((t) => {
       const o = was.find((x) => x.id === t.id);
       if (!o) return terms.push({ name: t.name, was: null, group: t.group, change: 'Added', lines: [] });
-      const lines = linesChanged(o.settings, t.settings);
+      // Its priority first, when it changed (priorityChange), then its settings.
+      const lines = [priorityChange(o, t), ...linesChanged(o.settings, t.settings)].filter(Boolean);
       if (lines.length || o.name !== t.name) terms.push({ name: t.name, was: o.name !== t.name ? o.name : null, group: t.group, change: 'Changed', lines });
     });
     was.filter((o) => !now.some((t) => t.id === o.id)).forEach((o) => terms.push({ name: o.name, was: null, group: o.group, change: 'Removed', lines: [] }));
+    // Its dates with their times when those changed (datesChange).
+    const dates = datesChange(prev, snap) || ['', ''];
     const contract = [
       ['Name', prev.name, snap.name],
-      ['Dates', agreementDatesLabel(prev, ' to '), agreementDatesLabel(snap, ' to ')],
+      ['Dates', ...dates],
       ['Applies to', appliesOf(prev), appliesOf(snap)],
     ]
       .filter(([, a, b]) => (a || '') !== (b || ''))
       .map(([label, before, value]) => ({ label, before: before || '—', value: value || '—' }));
     return { contract, terms };
   };
+  return { groupsOf, appliesOf, changedOf };
+}
+
+// Its Version history, newest first (portal.js contractHistory): [{version, date,
+// note, view}] — `view` that version as the admin's version view reads it from its
+// snapshot (name, status, dates, appliesTo, latest, groups, changed: what it changed
+// against the version before it, null on the first).
+function contractHistory(db, ag, company) {
+  const { groupsOf, appliesOf, changedOf } = versionReader(db, company);
   const viewOf = (snap, version, prev) => ({
     name: snap.name || ag.name,
     status: ag.status,
@@ -264,6 +274,31 @@ function contractHistory(db, ag, company) {
     const prev = history.slice(i + 1).find((x) => x.snapshot && x.version < h.version);
     return { version: h.version, date: day(h.date) || '', note: h.note || '', view: h.snapshot ? viewOf(h.snapshot, h.version, prev?.snapshot) : null };
   });
+}
+
+// What a version's snapshot `snap` changed against `prev`'s, as the B2B Portal's What
+// changed reads it (versionReader) — the admin's Version history shows it too
+// (ContractParts.jsx VersionTimeline).
+export const versionChanges = (db, company, snap, prev) => versionReader(db, company).changedOf(snap, prev);
+// How many changes that is: each contract fact, each term added or removed, and each
+// line of a changed term (its rename alone counts one) — as the B2B Portal counts them.
+export const changeCount = (changed) =>
+  changed ? changed.contract.length + changed.terms.reduce((n, t) => n + (t.change === 'Changed' ? Math.max(t.lines.length, 1) : 1), 0) : 0;
+
+// What the version waiting for its buyers changes against the one they approved, as a
+// version's What changed reads (changedOf) — from the snapshot it was sent with
+// (agreements.js logSentVersion) and the approved one's. Null when either has none.
+function pendingChanges(db, ag, company) {
+  const sent = (ag.history || []).find((h) => h.unapproved === 'sent' && h.sentAt === ag.pending?.sentAt && h.snapshot);
+  const approved = (ag.history || []).find((h) => !h.unapproved && h.version === ag.version && h.snapshot);
+  return sent && approved ? versionReader(db, company).changedOf(sent.snapshot, approved.snapshot) : null;
+}
+// A contract proposal sent again (revisedOffer): what the latest send changes against
+// the one before it, and when that one was sent — { changed, changedSince } — for its
+// What changed in the B2B Portal; {} when it was sent once.
+function offerChanges(db, ag, company) {
+  const o = revisedOffer(ag);
+  return o ? { changed: versionReader(db, company).changedOf(o.latest.snapshot, o.previous.snapshot), changedSince: fmtDay(o.previous.date) } : {};
 }
 
 // Its Preview prices at the location, as the admin's contract editor → Preview prices
@@ -411,21 +446,28 @@ function cardOf(db, ag, company, locationId, kind, change) {
     endResponses: ag.endResponses || [],
     // What the seller changed before activating it, for its Activities log.
     sellerUpdates: ag.sellerUpdates || [],
+    // The new versions the seller withdrew before they answered (agreements.js withdrawalsOf).
+    withdrawals: withdrawalsOf(ag),
     // When it last changed: the B2B Portal lists the newest first (lastUpdateOf).
     lastUpdate: lastUpdateOf(ag),
   };
 }
 
 // A contract's Activities log, as the real portal's backend's (portal.js
-// activitiesOf): every answer its buyers sent — Approve, Request changes, Request
-// cancellation — raw ({ kind, message, buyer, email, at, version }) with `status` for
+// activitiesOf): every answer its buyers sent — Approve, Decline, a request for changes
+// or to cancel it (Request changes / Request cancellation; on a proposal, Decline's two
+// choices) — raw ({ kind, message, buyer, email, at, version }) with `status` for
 // a request (Awaiting review: the latest answer to its version; Declined: the seller
-// declined it, `reply` { message, at }; New version sent; Updated by seller: sent
+// declined it, `reply` { message, at }; New version sent: while the version sent in
+// answer waits for them; Resolved in version N: they approved the version (or the
+// proposal sent again) that answered it; Updated by seller: sent
 // again without a new version — either with the seller's message as `reply` when they
 // added one (`replies`); Closed: they answered again on it) and none for an
-// approval — and each change the seller made before activating it ({ kind: 'updated',
-// note, at, version }), newest first. `ag`: { version, revision, buyerResponses,
-// declines, replies, sellerUpdates, endRequests, endResponses, newVersion } (`newVersion`: an Active one's version sent to its
+// approval — each change the seller made before activating it ({ kind: 'updated',
+// note, at, version }) and each new version they withdrew before the buyers answered
+// ({ kind: 'version-withdrawn', at, version }), newest first. `ag`: { version, revision, buyerResponses,
+// declines, replies, sellerUpdates, endRequests, endResponses, newVersion, withdrawals
+// (else its `history`) } (`newVersion`: an Active one's version sent to its
 // buyers since — a request to the version in force reads New version sent).
 export function activitiesOf(ag) {
   // Their latest request (an approval answers none: approvalOf).
@@ -434,9 +476,16 @@ export function activitiesOf(ag) {
   // once the contract is over (Closed).
   const open = new Set(openChangeRequests(ag));
   const over = PAST_STATUSES.includes(ag.status);
+  // The approval that settled a request for changes `r`: their first approval after it —
+  // of a later version, or of the proposal sent again (a later revision) — or null.
+  const resolvedBy = (r) =>
+    r.kind !== 'changes'
+      ? null
+      : (ag.buyerResponses || []).find((x) => x.kind === 'approve' && (x.version > r.version || (x.version === r.version && (x.revision || 0) > (r.revision || 0)))) || null;
   const answers = (ag.buyerResponses || []).map((r) => {
     // An approval, or a new version declined (Decline): a final answer, no status.
     if (r.kind === 'approve' || r.kind === 'decline') return { ...r, status: null, reply: null };
+    const done = resolvedBy(r);
     const d = (ag.declines || []).find((x) => x.responseKey === responseKey(r)) || null;
     // The seller's message sent with the contract in answer to it.
     const sent = !d ? (ag.replies || []).find((x) => x.responseKey === responseKey(r)) : null;
@@ -446,11 +495,13 @@ export function activitiesOf(ag) {
         ? ag.newVersion
           ? 'New version sent'
           : 'Awaiting review'
-        : r.version < (ag.version || 1)
-          ? 'New version sent'
-          : (r.revision || 0) < (ag.revision || 0)
-            ? 'Updated by seller'
-            : 'Closed';
+        : done
+          ? `Resolved in version ${done.version}`
+          : r.version < (ag.version || 1)
+            ? 'New version sent'
+            : (r.revision || 0) < (ag.revision || 0)
+              ? 'Updated by seller'
+              : 'Closed';
     const reply = d || sent;
     return { ...r, status, reply: reply ? { message: reply.message, at: reply.at } : null };
   });
@@ -470,29 +521,35 @@ export function activitiesOf(ag) {
   // In the order they happened (when each was sent; a day alone counts as its start) —
   // the seller's change before the answers to it — newest first.
   const timeOf = (x) => String(x.time || `${String(x.at || '').slice(0, 10)}T00:00:00.000Z`);
-  return [...updates, ...answers, ...ends]
+  // The new versions the seller withdrew (Withdrawn by seller).
+  const withdrawn = (ag.withdrawals || withdrawalsOf(ag)).map((w) => ({ kind: 'version-withdrawn', note: '', at: String(w.at || '').slice(0, 10), time: String(w.at || '').length > 10 ? w.at : null, version: w.version, status: null, reply: null }));
+  return [...updates, ...answers, ...ends, ...withdrawn]
     .map((x, i) => ({ x, i }))
     .sort((a, b) => timeOf(a.x).localeCompare(timeOf(b.x)) || a.i - b.i)
     .map(({ x }) => x)
     .reverse();
 }
 
-// The cards for one company location: { contract, upcoming, proposal, regular }
-// (`regular`: Business account's terms outside its contract, regularCard).
+// The cards for one company location: { contract, upcomings, proposals, regular, past }
+// (`regular`: Business account's terms outside its contract, regularCard). `upcomings`:
+// every Scheduled one there, a card each, the one starting first first. `proposals`:
+// every one waiting for their approval there, a card each — new versions of their
+// contracts first (the Active one's, then Scheduled ones' by start date), then contract
+// proposals by start date.
 export function portalContracts(db, companyId, locationId) {
   const company = (db.companies || []).find((c) => c.id === companyId);
-  if (!company || !(company.locations || []).some((l) => l.id === locationId)) return { contract: null, upcoming: null, proposal: null, regular: null, past: [] };
+  if (!company || !(company.locations || []).some((l) => l.id === locationId)) return { contract: null, upcomings: [], proposals: [], regular: null, past: [] };
   const active = activeAt(db, company, locationId);
-  // The company's contracts there with this status, the one starting soonest.
-  const soonest = (status, ok = () => true) =>
+  // The company's contracts there with this status, the one starting soonest first.
+  const withStatus = (status, ok = () => true) =>
     (db.agreements || [])
       .filter((a) => a.status === status && a.companyId === companyId && appliesAt(company, a, locationId) && ok(a))
-      .sort((a, b) => String(a.startDate).localeCompare(String(b.startDate)))[0];
-  const next = soonest('Scheduled');
+      .sort((a, b) => String(a.startDate).localeCompare(String(b.startDate)));
+  const scheduled = withStatus('Scheduled');
   // Its start date passed, a proposal has expired (the B2B app closes it when it loads).
-  const proposed = soonest('Proposed', (a) => !a.startDate || a.startDate >= TODAY);
+  const proposed = withStatus('Proposed', (a) => !a.startDate || a.startDate >= TODAY);
   // A new version of an Active one there (or one it would apply at) waiting for its
-  // buyers: the proposal before any other — approved, it applies right away
+  // buyers: before the contract proposals — approved, it applies right away
   // (`startDate` null), and it can't be asked to cancel (`update`). A Scheduled one's
   // the same, but approved it starts on its own date (`startDate`), its prices as when
   // it starts; its start date passed — or an Active one's end date — it expired (the B2B
@@ -508,16 +565,20 @@ export function portalContracts(db, companyId, locationId) {
       update: true,
       // The version they approved, which they keep if they decline this one.
       inForce: original(v).version || 1,
+      // What this one changes against it (pendingChanges), or null.
+      changed: pendingChanges(db, original(v), company),
     };
   };
-  const updating = (db.agreements || [])
+  const updates = (db.agreements || [])
     .map(pendingVersionOf)
-    .find((v) => v && v.companyId === companyId && (appliesAt(company, v, locationId) || appliesAt(company, original(v), locationId)) && waitingStill(original(v)));
-  const update = updating ? updateCard(updating, locationId) : null;
+    .filter((v) => v && v.companyId === companyId && (appliesAt(company, v, locationId) || appliesAt(company, original(v), locationId)) && waitingStill(original(v)))
+    .sort((a, b) => (original(a).status === 'Active' ? 0 : 1) - (original(b).status === 'Active' ? 0 : 1) || String(a.startDate).localeCompare(String(b.startDate)))
+    .map((v) => updateCard(v, locationId));
   return {
     contract: active ? cardOf(db, active, company, locationId, 'contract') : null,
-    upcoming: next ? cardOf(db, next, company, locationId, 'upcoming') : null,
-    proposal: update || (proposed ? cardOf(db, proposed, company, locationId, 'proposal') : null),
+    upcomings: scheduled.map((a) => cardOf(db, a, company, locationId, 'upcoming')),
+    // A contract proposal sent again: what changed since the offer before (offerChanges).
+    proposals: [...updates, ...proposed.map((p) => ({ ...cardOf(db, p, company, locationId, 'proposal'), ...offerChanges(db, p, company) }))],
     regular: regularCard(db, company, locationId),
     // Its contracts there that are over but stay (shownWhenOver), the one that ended last
     // first: read-only, with how it ended (`status`, and when: `closedOn`).
@@ -536,7 +597,7 @@ export function publishablePortalContracts(db) {
   (db.companies || []).forEach((c) => {
     (c.locations || []).forEach((l) => {
       const cards = portalContracts(db, c.id, l.id);
-      if (cards.contract || cards.upcoming || cards.proposal || cards.regular || cards.past.length) at[`${c.id}:${l.id}`] = cards;
+      if (cards.contract || cards.upcomings.length || cards.proposals.length || cards.regular || cards.past.length) at[`${c.id}:${l.id}`] = cards;
     });
   });
   return { v: 4, at };

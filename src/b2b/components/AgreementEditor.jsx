@@ -19,6 +19,7 @@ import {
   agreementAppliesToLabel,
   agreementDatesLabel,
   appliesAt,
+  heldLocations,
   isContractTerm,
   overlapLines,
   overlapsHeading,
@@ -33,6 +34,7 @@ import {
   endRequestOf,
   endDeclinedOf,
   versionDeclinedOf,
+  declinedSendOf,
   canEndAgreement,
   canDeleteAgreement,
   pendingVersionOf,
@@ -57,6 +59,8 @@ import { MenuButton, Modal, Tip, useWcId, SaveBar, leaveWithConfirmation } from 
 import { CdPageHead, editorBackLabel } from './companyLayout.jsx';
 import { TIMEZONES, storeTimezone } from '../timezones.js';
 import { latestBuyerResponse } from '../buyerEvents.js';
+import { partsOf, locationOf } from '../contractGroups.js';
+import { DesignTimeline, designShowing } from './ProposalDesign.jsx';
 
 // Main column + side column side by side once the page is wide enough (as the pricing editor's).
 const MAIN_ASIDE = '@container (inline-size > 700px) 2fr 1fr, 1fr';
@@ -88,6 +92,14 @@ export function AgreementEditor() {
   // A Draft (saved here with the save bar, never activated or sent) is still a new one.
   const draftRecord = record?.status === 'Draft' ? record : null;
   const saved = draftRecord ? undefined : record;
+  // A contract whose locations each keep their own snapshot (contractGroups.js — a UI
+  // simulation for now, ?case=locations): the page shows one location's at a time,
+  // picked at the top; its headings and confirmations name it.
+  const parts = saved ? partsOf(state.db, saved) : [];
+  const perLocation = parts.length > 1;
+  const here = perLocation ? locationOf(company, saved) : null;
+  const inHere = here ? ` (${here.name})` : '';
+  const atHere = here ? ` at ${here.name}` : '';
   // An Active one saved with Buyer must approve: the new version waiting for its buyers
   // (sent from here; the editor opens on it), read as a proposal — the version in force
   // stays until they approve it.
@@ -97,7 +109,7 @@ export function AgreementEditor() {
   // An open request before an approval (it answers none).
   const buyerResponse = cancelRequestOf(saved) || openRequestOf(waiting || saved) || latestBuyerResponse(waiting || saved);
   // Who answered and when: "Vo Hieu · Nov 9, 2026".
-  const answeredBy = buyerResponse ? [buyerResponse.buyer || buyerResponse.email, fmtDay(buyerResponse.at)].filter(Boolean).join(' · ') : '';
+  const answeredBy = buyerResponse ? [buyerResponse.buyer || buyerResponse.email, here?.name, fmtDay(buyerResponse.at)].filter(Boolean).join(' · ') : '';
   // The buyer's note (sent with Request changes or Request cancellation), opened from
   // its own section. Their latest request for changes can be declined (Decline
   // request in the header, with a reply they see): the contract then waits for them
@@ -111,6 +123,8 @@ export function AgreementEditor() {
   // Their message with a decline (of a new version, or of your request to end it),
   // opened from the Status (Buyer's message): the answer it came with.
   const [buyerMessage, setBuyerMessage] = useState(null);
+  // ?case=proposals (UI design only): the version or send picked in its Version history.
+  const [designPick, setDesignPick] = useState(null);
   const [declining, setDeclining] = useState(false);
   const [reply, setReply] = useState('');
   const declined = declineOf(waiting || saved);
@@ -131,7 +145,8 @@ export function AgreementEditor() {
   // one saved with it ticked. A Proposed one goes again when changed, and is activated
   // once they approved its version. Saved ticked, it can't be unticked (`approvalLocked`).
   const approval = !!draft.approval;
-  const approvalLocked = !!saved?.approval;
+  // A proposal withdrawn to a Draft was sent: it stays on too.
+  const approvalLocked = !!saved?.approval || !!draftRecord?.withdrawnProposal;
   const approvalChanged = !!saved && !!saved.approval !== approval;
   const proposed = saved?.status === 'Proposed';
   const proposal = proposalState(waiting || saved); // 'waiting' | 'approved' | 'changes' | null
@@ -198,14 +213,14 @@ export function AgreementEditor() {
   const canPick = (c) => (pickCompany ? c.id === draft.companyId || canCreateAgreement(state.db, c.id) : c.id === draft.companyId);
   const followStart = (companyId, locationIds) =>
     !saved && draft.startDate === defaultStartDate(state.db, draft.companyId, draft.locationIds) ? { startDate: defaultStartDate(state.db, companyId, locationIds) } : {};
-  // "Automatically apply this contract to locations added later": ticked by default
-  // for all locations, unticked for some; the merchant can change either.
-  const laterFor = (locationIds) => ({ applyLater: locationIds === null });
+  // "Automatically apply this contract to locations added later" is independent of
+  // Applies to: picking a company, all its locations or some, never ticks or unticks
+  // it — only the merchant does.
   // Shown only for a company with Auto-add locations on — in the company modal, the one
   // ticked there (ticking one picks it), so none before a company is ticked. Hidden, it
   // keeps its value, so turning Auto-add back on shows it as it was.
   const laterShown = !!company?.autoAddLocations;
-  const setCompany = (id, locationIds) => patch({ companyId: id, locationIds, ...laterFor(locationIds), ...followStart(id, locationIds) });
+  const setCompany = (id, locationIds) => patch({ companyId: id, locationIds, applyLater: addsLaterLocations(draft), ...followStart(id, locationIds) });
   // The contract's company and locations as the picker's picks: the whole company,
   // or `companyId::locationId` keys for some of its locations.
   const picks = companyPicks(
@@ -219,9 +234,16 @@ export function AgreementEditor() {
       const id = picked.find((x) => x !== draft.companyId) || picked[0] || (pickCompany ? '' : draft.companyId);
       const locationIds = !id ? null : companyIds.includes(id) ? null : locationKeys.filter((k) => k.startsWith(`${id}::`)).map((k) => k.split('::')[1]);
       if (id !== draft.companyId) setCompany(id, locationIds);
-      else patch({ locationIds, ...((locationIds === null) !== (draft.locationIds === null) ? laterFor(locationIds) : {}), ...followStart(id, locationIds) });
+      else patch({ locationIds, applyLater: addsLaterLocations(draft), ...followStart(id, locationIds) });
     },
   );
+  // How many locations it applies to (Applies to's help text, from two).
+  const sharedCount = picks.selectedCompanies.reduce((n, c) => n + c.ticked.length, 0);
+  // Locations added to the company while it waits for its buyers: not in what they're
+  // answering — they join it once they approve it (agreements.js heldLocations).
+  const held = saved ? heldLocations(state.db, saved) : [];
+  // Its one location, when it has just one (none for a company without locations).
+  const onlyLocation = sharedCount === 1 ? picks.selectedCompanies[0].locs.find((l) => l.id === picks.selectedCompanies[0].ticked[0]) || null : null;
 
   // Its pricing and limits: each opens in its editor on top (Edit), or comes out
   // (Remove). Add creates a new one there, or copies existing ones from the Pricing and
@@ -286,16 +308,24 @@ export function AgreementEditor() {
   });
   // One line per contract, two at most (overlapLines). The box says what saving does.
   const overlapList = company ? overlapLines(company, overlapsNow) : [];
-  // Over a contract its buyers approved, it can't be saved or sent (approvedTakeovers):
-  // ending or changing that one needs their approval. Said at the top, Save/Send off.
-  const approvedTaken = company ? approvedTakeovers(state.db, draft, saved, started) : [];
+  // Over a contract its buyers approved (approvedTakeovers): ending or changing that one
+  // needs their approval, so this one goes to them too — saved with Buyer must approve,
+  // it's sent to them (they approve the takeover with it). Without it, it can't be saved
+  // or activated: said at the top, Save/Activate off.
+  const approvedTaken = company && !approval ? approvedTakeovers(state.db, draft, saved, started) : [];
+  const takenNumbers = joinAnd(approvedTaken.map((h) => h.old.number));
   const takenLine = approvedTaken.length
-    ? `${joinAnd(approvedTaken.map((h) => h.old.number))} ${approvedTaken.length === 1 ? 'was' : 'were'} approved by ${who}’s buyers. This contract would take over ${joinAnd(
+    ? `${takenNumbers} ${approvedTaken.length === 1 ? 'was' : 'were'} approved by ${who}’s buyers. This contract would take over ${joinAnd(
         [...new Set(approvedTaken.flatMap((h) => h.shared.map((l) => l.name)))],
-      )}, which needs their approval. Send them a new version of ${approvedTaken.length === 1 ? approvedTaken[0].old.number : 'those contracts'} first${
-        // Only an Active one can be asked to end (End contract).
-        approvedTaken.every((h) => h.old.status === 'Active') ? `, or ask them to end ${approvedTaken.length === 1 ? 'it' : 'them'}` : ''
-      }.`
+      )}, so it needs their approval too. ${
+        // Before it starts, Buyer must approve can be turned on; once started, it can't.
+        !started
+          ? 'Turn on Buyer must approve to send it to them.'
+          : `Send them a new version of ${approvedTaken.length === 1 ? approvedTaken[0].old.number : 'those contracts'} first${
+              // Only an Active one can be asked to end (End contract).
+              approvedTaken.every((h) => h.old.status === 'Active') ? `, or ask them to end ${approvedTaken.length === 1 ? 'it' : 'them'}` : ''
+            }.`
+      }`
     : null;
 
   // Saving changes what the company gets (a new one goes in force: Active, or Scheduled
@@ -304,8 +334,8 @@ export function AgreementEditor() {
   // Overlaps box when it overlaps other contracts.
   const goLive = () => (!valid ? setTried(true) : overlapsNow.length ? setOverlapBox(true) : setConfirm(true));
   // Not Scheduled or Active yet (Proposed): sending it again keeps its version.
-  // Every version sent or saved has its own number (nextVersionNumber): after one its
-  // buyers declined, the next is a new one.
+  // The next version's number (nextVersionNumber): one its buyers declined, sent again,
+  // keeps its number.
   const nextVersion = waiting ? waiting.version : proposed ? saved.version : saved ? nextVersionNumber(saved) : 1;
   // Saving a live contract unchanged would only add an empty version.
   const unchanged = live && !approvalChanged && sameAgreement(saved, draft, db, state.db);
@@ -332,6 +362,10 @@ export function AgreementEditor() {
   // Scheduled or Active, saved with Buyer must approve: the version they approved stays
   // (still starts on its date, or stays in force) while a new one waits for them.
   const keeps = live && !!saved.approval;
+  // A send its buyers declined is closed: as it was, it isn't sent again — Send to buyer
+  // waits for a change (declinedSendOf). One you withdrew can go again as it was.
+  const sentBefore = saved || (draftRecord?.withdrawnProposal ? draftRecord : null);
+  const declinedAsIs = !!sentBefore && sends && !!declinedSendOf(sentBefore, draft, db, state.db);
   const startsOn = saved ? fmtDay(saved.startDate) : '';
   const canActivate = proposalUnchanged && (proposal === 'approved' || !approval);
   const goSend = () => (!valid ? setTried(true) : setSending(true));
@@ -344,16 +378,17 @@ export function AgreementEditor() {
   const when = startsLater ? `on ${fmtDay(draft.startDate)}` : 'right away';
   // The Save / Save as version box: "ABC gets these terms right away, until Oct 31, 2026."
   const getsTerms = `${company?.name || 'The company'} gets these terms ${when}${draft.endDate ? `, until ${fmtDay(draft.endDate)}` : ''}.`;
-  // On a version other than the one in force (picked in its Version history, or the one
+  // On a version other than the one in use (picked in its Version history, or the one
   // its buyers declined, which it opens on): the Overview says which, and which is in
-  // force — "Showing version 2 (declined). Version 1 is in force."
+  // use — "Showing version 2 as sent on Nov 22, 2026 (declined). Version 1 is in use."
   const loadedEntry = saved && state.agreementEditor.loaded ? (saved.history || []).find((h) => entryKey(h) === state.agreementEditor.loaded) || null : null;
   const shownState = loadedEntry ? unapprovedState(saved, loadedEntry) : null;
+  const SHOWN_STATE = { 'Waiting for buyer': 'awaiting buyer', 'Sent to buyer': 'approved', Declined: 'declined', Expired: 'expired', Withdrawn: 'withdrawn' };
   const showingLine =
     loadedEntry && loadedEntry !== versionEntry(saved, saved.version)
-      ? `Showing version ${loadedEntry.version}${shownState ? ` (${shownState.toLowerCase()})` : ''}. ${
-          saved.status === 'Active' ? `Version ${saved.version} is in force.` : saved.status === 'Scheduled' ? `Version ${saved.version} starts ${fmtDay(saved.startDate)}.` : ''
-        }`.trim()
+      ? `Showing version ${loadedEntry.version}${
+          shownState ? ` as sent on ${fmtDay(loadedEntry.date)} (${SHOWN_STATE[shownState] || shownState.toLowerCase()})` : ''
+        }. ${saved.status === 'Active' ? `Version ${saved.version} is in use.` : saved.status === 'Scheduled' ? `Version ${saved.version} starts ${fmtDay(saved.startDate)}.` : ''}`.trim()
       : null;
   // Overview: the contract at a glance, from the draft, so unsaved edits count.
   const count = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
@@ -369,6 +404,12 @@ export function AgreementEditor() {
 
   // Your request to end it (or to cancel it) waiting for them: Withdraw is the only action.
   const withdrawing = endAsked ? { content: endAsked.cancel ? 'Withdraw cancel request' : 'Withdraw end request', onAction: () => dispatch({ type: 'WITHDRAW_END_REQUEST', id: saved.id }), disabled: edited } : null;
+  // A new version waiting for them, not answered yet: Withdraw it (sent again, it keeps
+  // its number).
+  const withdrawingVersion = waitingUnanswered ? { content: `Withdraw version ${waiting.version}`, onAction: () => dispatch({ type: 'WITHDRAW_VERSION', id: saved.id }), disabled: edited } : null;
+  // A proposal waiting for them, not answered yet: Withdraw it — back to Draft, to change
+  // and send again (its version stays).
+  const withdrawingProposal = proposalWaits ? { content: 'Withdraw proposal', onAction: () => dispatch({ type: 'WITHDRAW_PROPOSAL', id: saved.id }), disabled: edited } : null;
   // While something here is edited and not saved (the save bar), the actions wait: saved,
   // they go on from what was saved. A new one is saved first (Save, a Draft).
   const unsaved = edited || !record;
@@ -376,10 +417,14 @@ export function AgreementEditor() {
     ? { content: 'Decline request', onAction: () => setRejecting(true), disabled: edited }
     : withdrawing
     ? withdrawing
+    : withdrawingVersion
+    ? withdrawingVersion
+    : withdrawingProposal
+    ? withdrawingProposal
     : canActivate
     ? { content: 'Activate', onAction: goLive, disabled: !!takenLine || edited }
     : sends
-      ? { content: 'Send to buyer', onAction: goSend, disabled: unsaved || !!takenLine || !!endAsked || proposalWaits || (proposed ? proposalUnchanged && !approvalChanged : waiting ? waitingUnchanged || waitingUnanswered : unchanged) }
+      ? { content: 'Send to buyer', onAction: goSend, disabled: unsaved || !!takenLine || !!endAsked || proposalWaits || declinedAsIs || (proposed ? proposalUnchanged && !approvalChanged : waiting ? waitingUnchanged || waitingUnanswered : unchanged) }
       : { content: proposed || !live ? 'Activate' : `Save as version ${nextVersion}`, onAction: goLive, disabled: unsaved || !!takenLine || unchanged };
   // End contract — Cancel contract for one that hasn't started (one its buyers approved:
   // it asks them to cancel it). While their request for changes is open it can't be
@@ -425,7 +470,9 @@ export function AgreementEditor() {
         }`
     : proposed
       ? !proposalUnchanged
-        ? `Sending gives ${who}’s buyers your changes to approve. It stays version ${saved.version}; the changes go in its Activities log.`
+        ? declinedAsIs
+          ? `${who}’s buyers declined these terms before. Change them to send it again.`
+          : `Sending gives ${who}’s buyers your changes to approve. It stays version ${saved.version}; the changes go in its Activities log.`
         : canActivate
           ? `Activating gives ${who} these terms ${when}${proposal === 'approved' ? '' : '. Its buyers haven’t approved it'}.`
           : proposal === 'changes'
@@ -444,7 +491,9 @@ export function AgreementEditor() {
               : started
                 ? `Version ${saved.version} is in effect. Any changes you make are sent to the buyers for approval as version ${nextVersion}.`
                 : ''
-            : `Sending gives ${who}’s buyers your changes as version ${nextVersion} to approve. Version ${saved.version} ${stays} until they approve it.`
+            : !waiting && declinedAsIs
+              ? `${who}’s buyers declined version ${nextVersion} as it is. Change the terms to send it again${liveRequest ? ', or decline their request' : ''}. Version ${saved.version} ${started ? 'remains in effect' : 'remains scheduled'}.`
+              : `Sending gives ${who}’s buyers your changes as version ${nextVersion} to approve. Version ${saved.version} ${stays} until they approve it.`
         : sends
           ? saved
             ? unchanged
@@ -467,7 +516,7 @@ export function AgreementEditor() {
   // proposal waiting for them is (statusNote).
   const declinedNote =
     !openAsk && versionDeclined
-      ? `${who}’s buyers declined version ${versionDeclined.version} on ${fmtDay(versionDeclined.at)}.`
+      ? `${who}’s buyers declined version ${versionDeclined.version} on ${fmtDay(versionDeclined.at)}.${declinedAsIs ? ' Change the terms to send it again.' : ''}`
       : !openAsk && endDeclined
         ? `${who}’s buyers declined ${endDeclined.req.cancel ? 'cancelling' : 'ending'} it on ${fmtDay(endDeclined.answer.at)}.`
         : '';
@@ -547,7 +596,7 @@ export function AgreementEditor() {
           <s-stack gap="small">
             {/* What the dates do, in the heading's ⓘ (as Applies to's). */}
             <s-stack direction="inline" gap="small-400" alignItems="center">
-              <s-heading>Dates</s-heading>
+              <s-heading>{`Dates${inHere}`}</s-heading>
               <span style={{ display: 'inline-flex', cursor: 'help' }}>
                 <s-icon type="info" color="subdued" interestFor={datesTipId} />
               </span>
@@ -626,7 +675,7 @@ export function AgreementEditor() {
           <s-stack gap="small">
             {/* That they're the contract's own, on hover of the info icon. */}
             <s-stack direction="inline" gap="small-300" alignItems="center">
-              <s-heading>Terms</s-heading>
+              <s-heading>{`Terms${inHere}`}</s-heading>
               <Tip content="Pricing and order limits here are used only in this contract. They don’t show in Pricing or Order limits with your regular pricing and limits.">
                 <s-icon type="info" color="subdued" />
               </Tip>
@@ -705,77 +754,112 @@ export function AgreementEditor() {
           </s-section>
         ) : null}
 
-        <s-section>
-          <s-stack gap="small-200">
-            <s-stack direction="inline" gap="small-400" alignItems="center">
-              <s-heading>Applies to</s-heading>
-              {pickCompany && (
-                <>
+        {/* Its locations, each with its own snapshot. Add location (copies the one
+            shown) isn't built yet in this simulation. */}
+        {perLocation ? (
+          <s-section>
+            <s-stack gap="small-200">
+              <s-heading>Locations</s-heading>
+              <s-paragraph>{parts.map((p) => locationOf(company, p)?.name || p.id).join(', ')}</s-paragraph>
+              <div>
+                <s-button disabled>Add location</s-button>
+              </div>
+            </s-stack>
+          </s-section>
+        ) : (
+          <s-section>
+            <s-stack gap="small-200">
+              <s-stack direction="inline" gap="small-400" alignItems="center">
+                <s-heading>Applies to</s-heading>
+                {pickCompany && (
+                  <>
+                    <span style={{ display: 'inline-flex', cursor: 'help' }}>
+                      <s-icon type="info" color="subdued" interestFor={scopeTipId} />
+                    </span>
+                    <s-tooltip id={scopeTipId}>
+                      <s-paragraph fontSize="small">
+                        A location can be in one contract at a time. Where dates overlap, the contract that starts later takes over.
+                      </s-paragraph>
+                    </s-tooltip>
+                  </>
+                )}
+              </s-stack>
+              {/* Like the pricing and order limit editors: opens on click / Enter, not on
+                  focus — closing the modal hands focus back to this field. */}
+              <s-search-field
+                label="Search companies"
+                labelAccessibilityVisibility="exclusive"
+                placeholder="Search companies"
+                value=""
+                disabled={locked}
+                onClick={() => !locked && setCompanyModal(true)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !locked) setCompanyModal(true);
+                }}
+              />
+              {picks.selectedCompanies.length ? (
+                <s-stack direction="inline" gap="small-300">
+                  {picks.selectedCompanies.map((c) => (
+                    <s-clickable-chip
+                      key={c.id}
+                      removable={pickCompany}
+                      accessibilityLabel={pickCompany ? `Remove ${picks.tagLabel(c)}` : picks.tagLabel(c)}
+                      onRemove={() => picks.setTicked(c, [])}
+                    >
+                      {picks.tagLabel(c)}
+                    </s-clickable-chip>
+                  ))}
+                </s-stack>
+              ) : null}
+              {held.length ? (
+                <s-paragraph color="subdued" fontSize="small">
+                  {`${held.map((l) => l.name).join(', ')} will be added when ${who}’s buyers approve.`}
+                </s-paragraph>
+              ) : null}
+              {/* Two or more locations: they share it — one set of terms for all of them. */}
+              {sharedCount >= 2 ? (
+                <s-paragraph color="subdued" fontSize="small">
+                  {approval
+                    ? `These ${sharedCount} locations share this contract. Changes apply to all, and any buyer can approve or decline on behalf of all locations.`
+                    : `These ${sharedCount} locations share this contract. Any change applies to all locations.`}
+                </s-paragraph>
+              ) : null}
+              {/* Here and in the company modal, while the company auto-adds locations. */}
+              {/* How new locations move between contracts, in its ⓘ. */}
+              {laterShown && (
+                <s-stack direction="inline" gap="small-300" alignItems="center">
+                  <s-checkbox
+                    label="Automatically apply this contract to locations added later"
+                    checked={addsLaterLocations(draft)}
+                    disabled={locked}
+                    onChange={(e) => patch({ applyLater: e.currentTarget.checked })}
+                  />
                   <span style={{ display: 'inline-flex', cursor: 'help' }}>
-                    <s-icon type="info" color="subdued" interestFor={scopeTipId} />
+                    <s-icon type="info" color="subdued" interestFor={laterTipId} />
                   </span>
-                  <s-tooltip id={scopeTipId}>
+                  <s-tooltip id={laterTipId}>
                     <s-paragraph fontSize="small">
-                      A location can be in one contract at a time. Where dates overlap, the contract that starts later takes over.
+                      When multiple contracts apply to locations added later, a new location moves to each new contract as soon as it starts, even if the previous one is still active.
                     </s-paragraph>
                   </s-tooltip>
-                </>
+                </s-stack>
+              )}
+              {/* One location, ticked: locations added later share it with that one. */}
+              {laterShown && onlyLocation && addsLaterLocations(draft) ? (
+                <s-paragraph color="subdued" fontSize="small">
+                  {approval
+                    ? `Locations added later will share this contract with ${onlyLocation.name}. Changes apply to all, and any buyer can approve or decline on behalf of all locations.`
+                    : `Locations added later will share this contract with ${onlyLocation.name}. Any change applies to all locations.`}
+                </s-paragraph>
+              ) : null}
+              {(shown('company') || shown('scope')) && (
+                <s-paragraph tone="critical" id="agreement-scope">
+                  {shown('company') || shown('scope')}
+                </s-paragraph>
               )}
             </s-stack>
-            {/* Like the pricing and order limit editors: opens on click / Enter, not on
-                focus — closing the modal hands focus back to this field. */}
-            <s-search-field
-              label="Search companies"
-              labelAccessibilityVisibility="exclusive"
-              placeholder="Search companies"
-              value=""
-              disabled={locked}
-              onClick={() => !locked && setCompanyModal(true)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !locked) setCompanyModal(true);
-              }}
-            />
-            {picks.selectedCompanies.length ? (
-              <s-stack direction="inline" gap="small-300">
-                {picks.selectedCompanies.map((c) => (
-                  <s-clickable-chip
-                    key={c.id}
-                    removable={pickCompany}
-                    accessibilityLabel={pickCompany ? `Remove ${picks.tagLabel(c)}` : picks.tagLabel(c)}
-                    onRemove={() => picks.setTicked(c, [])}
-                  >
-                    {picks.tagLabel(c)}
-                  </s-clickable-chip>
-                ))}
-              </s-stack>
-            ) : null}
-            {/* Here and in the company modal, while the company auto-adds locations. */}
-            {/* How new locations move between contracts, in its ⓘ. */}
-            {laterShown && (
-              <s-stack direction="inline" gap="small-300" alignItems="center">
-                <s-checkbox
-                  label="Automatically apply this contract to locations added later"
-                  checked={addsLaterLocations(draft)}
-                  disabled={locked}
-                  onChange={(e) => patch({ applyLater: e.currentTarget.checked })}
-                />
-                <span style={{ display: 'inline-flex', cursor: 'help' }}>
-                  <s-icon type="info" color="subdued" interestFor={laterTipId} />
-                </span>
-                <s-tooltip id={laterTipId}>
-                  <s-paragraph fontSize="small">
-                    When multiple contracts apply to locations added later, a new location moves to each new contract as soon as it starts, even if the previous one is still active.
-                  </s-paragraph>
-                </s-tooltip>
-              </s-stack>
-            )}
-            {(shown('company') || shown('scope')) && (
-              <s-paragraph tone="critical" id="agreement-scope">
-                {shown('company') || shown('scope')}
-              </s-paragraph>
-            )}
-          </s-stack>
-        </s-section>
+          </s-section>
+        )}
       </s-stack>
 
       <s-stack gap="base">
@@ -790,18 +874,35 @@ export function AgreementEditor() {
                 </Tip>
               ) : null}
             </s-stack>
+            {/* One location's snapshot at a time: picking another opens that location's
+                (not while something here is edited and not saved). The status below is
+                the one shown. */}
+            {perLocation ? (
+              <s-select
+                label="Location"
+                value={saved.id}
+                disabled={edited}
+                onChange={(e) => dispatch({ type: 'OPEN_AGREEMENT_EDITOR', agreementId: e.currentTarget.value, returnTo: state.agreementEditor.returnTo })}
+              >
+                {parts.map((p) => (
+                  <s-option key={p.id} value={p.id}>
+                    {locationOf(company, p)?.name || p.id}
+                  </s-option>
+                ))}
+              </s-select>
+            ) : null}
             <s-stack gap="small-200">
               <div>
                 <s-stack direction="inline" gap="small-200">
                   <s-badge tone={started ? 'success' : proposed ? 'attention' : 'info'}>{statusLabel(saved)}</s-badge>
                   {/* A request waiting beside its status, which stays (pendingNote) — as in
                       the Contracts list and their B2B Portal. Its note is in Buyer note, below. */}
-                  {pendingNote(saved) ? <s-badge>{pendingNote(saved)}</s-badge> : null}
+                  {saved.design ? <s-badge>{saved.design.badge}</s-badge> : pendingNote(saved) ? <s-badge>{pendingNote(saved)}</s-badge> : null}
                 </s-stack>
               </div>
-              {shownNote ? (
+              {saved.design || shownNote ? (
                 <s-paragraph color="subdued" fontSize="small">
-                  {shownNote}
+                  {saved.design ? saved.design.statusNote : shownNote}
                 </s-paragraph>
               ) : null}
               {/* What they wrote with a decline, in its own modal. */}
@@ -833,7 +934,11 @@ export function AgreementEditor() {
       ) : null}
       <s-section heading="Overview">
         <s-stack gap="small">
-          {showingLine ? <s-banner tone="info">{showingLine}</s-banner> : null}
+          {saved?.design ? (
+            designShowing(saved, designPick) ? <s-banner tone="info">{designShowing(saved, designPick)}</s-banner> : null
+          ) : showingLine ? (
+            <s-banner tone="info">{showingLine}</s-banner>
+          ) : null}
           <s-stack gap="small-300">
             {overview.map(([icon, label, value]) => (
               <s-grid key={label} gridTemplateColumns="auto 88px minmax(0, 1fr)" gap="small-200" alignItems="start">
@@ -855,12 +960,18 @@ export function AgreementEditor() {
         <s-section>
           {/* A version picked there: the editor goes on from it (LOAD_AGREEMENT_VERSION) —
               the one waiting for its buyers, one they declined, the one in force… */}
+          {saved.design ? (
+            <DesignTimeline ag={saved} title={`Version history${inHere}`} picked={designPick} onPick={setDesignPick} />
+          ) : (
           <VersionTimeline
+            ag={saved}
+            title={`Version history${inHere}`}
             history={saved.history}
             current={state.agreementEditor.loaded || saved.version}
             onView={(version, h) => (edited ? setSwitching(h) : loadVersion(h))}
             aside={activities.length ? <s-link onClick={() => setLogOpen(true)}>Activities log</s-link> : null}
           />
+          )}
         </s-section>
       ) : null}
       </s-stack>
@@ -914,7 +1025,7 @@ export function AgreementEditor() {
       ) : null}
       {/* Decline request: a reply is required; the contract stays as it is and waits. */}
       {declining && saved ? (
-        <Modal onClose={() => setDeclining(false)} heading="Decline the buyer’s request?">
+        <Modal onClose={() => setDeclining(false)} heading={here ? `Decline the request from ${here.name}?` : 'Decline the buyer’s request?'}>
           <s-stack gap="small">
             <s-paragraph>
               {waiting
@@ -949,7 +1060,7 @@ export function AgreementEditor() {
           </s-button>
         </Modal>
       ) : null}
-      {logOpen && saved ? <ActivitiesLogModal number={saved.number} activities={activities} onClose={() => setLogOpen(false)} /> : null}
+      {logOpen && saved ? <ActivitiesLogModal number={saved.number} activities={activities} closedDeclined={saved.status === 'Declined'} onClose={() => setLogOpen(false)} /> : null}
       {deleting && record && <DeleteContractModal ag={record} onClose={() => setDeleting(false)} />}
       {ending && saved && <EndContractModal ag={saved} onClose={() => setEnding(false)} onDone={close} />}
       {/* Decline request (to cancel it): a reply is required; it goes back to the status
@@ -974,7 +1085,7 @@ export function AgreementEditor() {
         </Modal>
       ) : null}
       {rejecting && saved ? (
-        <Modal onClose={() => setRejecting(false)} heading="Decline the cancellation request?">
+        <Modal onClose={() => setRejecting(false)} heading={`Decline the cancellation request${atHere}?`}>
           <s-stack gap="small">
             <s-paragraph>
               {saved.status === 'Scheduled' || started
@@ -1011,7 +1122,7 @@ export function AgreementEditor() {
       ) : null}
       {/* Cancel contract: Cancelled right away; the editor closes. */}
       {cancelling && saved ? (
-        <Modal onClose={() => setCancelling(false)} heading={`${started ? 'End' : 'Cancel'} ${saved.number}?`}>
+        <Modal onClose={() => setCancelling(false)} heading={`${started ? 'End' : 'Cancel'} ${saved.number}${atHere}?`}>
           <s-paragraph>
             {`${who}’s buyers asked to cancel it. ${
               started ? 'It ends now, at their request: its pricing and order limits come off right away' : 'It’s cancelled now: none of its terms apply'
@@ -1092,7 +1203,7 @@ export function AgreementEditor() {
         </Modal>
       )}
       {confirm && (
-        <Modal onClose={() => setConfirm(false)} heading={live ? `Save ${draft.number} as version ${nextVersion}?` : `Activate ${draft.number}?`}>
+        <Modal onClose={() => setConfirm(false)} heading={live ? `Save ${draft.number}${atHere} as version ${nextVersion}?` : `Activate ${draft.number}${atHere}?`}>
           {onlyLater ? (
             <s-paragraph>
               {addsLaterLocations(draft)
@@ -1133,7 +1244,7 @@ export function AgreementEditor() {
       )}
       {/* Send to buyer: it goes to their B2B Portal to approve; nothing applies yet. */}
       {sending && (
-        <Modal onClose={closeSending} heading={saved ? `Send version ${nextVersion} to the buyer?` : `Send ${draft.number} to the buyer?`}>
+        <Modal onClose={closeSending} heading={saved ? (here ? `Send version ${nextVersion} to buyers at ${here.name}?` : `Send version ${nextVersion} to the buyer?`) : `Send ${draft.number} to the buyer?`}>
           <s-stack gap="small">
             {saved ? (
               <s-paragraph>{`${waiting ? agreementChanges(waiting, draft, db, withStagedTerms(state.db, saved.pending.staged)) : agreementChanges(saved, draft, db, state.db)}.`}</s-paragraph>

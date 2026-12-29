@@ -3,7 +3,6 @@ import { useStore } from '../store.jsx';
 import { DEMO_ACCOUNTS, BUSINESS_SUMMARY, QUOTE_STATUS, REQUEST_STATUS, contractsForSession, orderRequestsForSession, productBySku, quotaInForce } from '../data/products.js';
 import { ApplyForm } from '../components/ApplyForm.jsx';
 import { ContractCard, UpcomingContractCard, ProposalCard, Quota, TermBoxes } from '../components/PortalContracts.jsx';
-import { buyerActionText } from '../../b2b/agreements.js';
 import { readRegistrationForm } from '../../shared/registrationForm.js';
 import { addInvoiceCheckout } from '../../shared/persistence.js';
 import { money } from '../utils.js';
@@ -144,10 +143,10 @@ function Portal({ session, company, application, requests, go, dispatch }) {
   // Its Active contract, the next one scheduled at its location and one sent for it to
   // approve (PortalContracts.jsx), and what it buys under outside its contract
   // (`regular`, Business account).
-  const { contract, upcoming, proposal, regular, past } = contractsForSession(session);
-  // What needs them first: their location's proposal, else one elsewhere in the company,
-  // else a contract the seller asked to end.
-  const needs = [proposal, contract, upcoming].find((p) => p?.action) || null;
+  const { contract, upcomings, proposals, regular, past } = contractsForSession(session);
+  // How many contracts need them: the proposals waiting for them and the ones the seller
+  // asked to end — each on its card at the same time, answered in any order.
+  const needs = [...proposals, contract, ...upcomings].filter((p) => p?.action).length;
   const orders = session.orders || [];
   // An order opened from the Orders panel, by its key.
   const [openKey, setOpenKey] = useState(null);
@@ -166,9 +165,9 @@ function Portal({ session, company, application, requests, go, dispatch }) {
   const contractQuota = quota && (contract?.limitDetails || []).some((d) => d.quota?.period === quota.period) ? quota : null;
   // A new version of one of their contracts waiting for them goes on that contract's card
   // (its Version dropdown): one card per contract.
-  const updates = [proposal].filter((p) => p?.update);
+  const updates = proposals.filter((p) => p?.update);
   const waitingFor = (c) => (c ? updates.find((u) => u.number === c.number) || null : null);
-  const merged = new Set([contract, upcoming].map(waitingFor).filter(Boolean));
+  const merged = new Set([contract, ...upcomings].map(waitingFor).filter(Boolean));
   const latest = (c) => [c?.lastUpdate, waitingFor(c)?.lastUpdate].filter(Boolean).sort().pop() || '';
   // Its contracts in one section, the one changed last first (`lastUpdate`; on the same
   // day, the Contract, then Upcoming, then the proposal) and open. `el(open)`: the part.
@@ -180,7 +179,7 @@ function Portal({ session, company, application, requests, go, dispatch }) {
         <ContractCard contract={contract} waiting={waitingFor(contract)} session={session} quota={contractQuota} open={open} onAnswered={() => dispatch({ type: 'CONTRACTS_CHANGED' })} />
       ),
     },
-    upcoming && {
+    ...upcomings.map((upcoming) => ({
       key: `upcoming-${upcoming.number}`,
       at: latest(upcoming),
       el: (open) => (
@@ -193,12 +192,15 @@ function Portal({ session, company, application, requests, go, dispatch }) {
           onAnswered={() => dispatch({ type: 'CONTRACTS_CHANGED' })}
         />
       ),
-    },
-    proposal && !merged.has(proposal) && {
-      key: `proposal-${proposal.number}-${proposal.version}`,
-      at: proposal.lastUpdate,
-      el: (open) => <ProposalCard contract={proposal} session={session} locationName={company?.location} open={open} onAnswered={() => dispatch({ type: 'CONTRACTS_CHANGED' })} />,
-    },
+    })),
+    // Each proposal waiting for them, a card of its own.
+    ...proposals
+      .filter((p) => !merged.has(p))
+      .map((p) => ({
+        key: `proposal-${p.number}-${p.version}`,
+        at: p.lastUpdate,
+        el: (open) => <ProposalCard contract={p} session={session} locationName={company?.location} open={open} onAnswered={() => dispatch({ type: 'CONTRACTS_CHANGED' })} />,
+      })),
   ]
     .filter(Boolean)
     .map((c, i) => ({ ...c, i }))
@@ -221,11 +223,11 @@ function Portal({ session, company, application, requests, go, dispatch }) {
         }
       />
 
-      {/* What needs them: the contract waiting for their approval (agreements.js
-          buyerActionText) — Action needed, at the top of the page. */}
+      {/* What needs them: how many contracts — Action needed, at the top of the page;
+          each says what on its card. */}
       {company && needs ? (
         <div className="acct-banner">
-          <span className="badge badge--red">Action needed</span> {buyerActionText(needs, needs.action)}
+          <span className="badge badge--red">Action needed</span> {`${needs} contract${needs === 1 ? ' needs' : 's need'} your action`}
         </div>
       ) : null}
 

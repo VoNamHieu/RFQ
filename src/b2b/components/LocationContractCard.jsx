@@ -1,6 +1,7 @@
 import React from 'react';
 import { useStore } from '../store.jsx';
-import { openAgreements, appliesAt } from '../agreements.js';
+import { openAgreements, proposedAgreements, appliesAt } from '../agreements.js';
+import { isPerLocation } from '../contractGroups.js';
 import { SummaryHoverCard, contractSummaryItems } from './SummaryHoverCard.jsx';
 import { SideBlock, SideRow, BLOCK_HELP, backTo } from './companyLayout.jsx';
 
@@ -10,7 +11,11 @@ import { SideBlock, SideRow, BLOCK_HELP, backTo } from './companyLayout.jsx';
 // here on save or cancel.
 export function LocationContractCard({ company, location }) {
   const { state, dispatch } = useStore();
-  const here = openAgreements(state.db, company.id).filter((a) => appliesAt(company, a, location.id));
+  // A contract whose locations each keep their own snapshot (contractGroups.js) shows
+  // this location's, sent to its buyers (Proposed) too: "CT-1001 · Proposed".
+  const here = [...openAgreements(state.db, company.id), ...proposedAgreements(state.db, company.id).filter((a) => isPerLocation(state.db, a))].filter((a) =>
+    appliesAt(company, a, location.id),
+  );
   const returnTo = { view: 'location', selectedCompany: company.id, selectedLocation: location.id };
   const open = (a) => dispatch({ type: 'OPEN_AGREEMENT_EDITOR', agreementId: a.id, returnTo });
   const create = () => dispatch({ type: 'OPEN_AGREEMENT_EDITOR', companyId: company.id, locationIds: [location.id], returnTo });

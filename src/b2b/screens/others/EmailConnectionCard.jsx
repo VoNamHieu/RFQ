@@ -4,10 +4,11 @@ import { DEFAULT_SMTP_FORM, EMAIL_CONNECT_READ_MORE_URL, ENCRYPTION_OPTIONS } fr
 import { StatusDot } from '../../components/companyLayout.jsx';
 
 // "Sender email" card (production: features/Email/components/EmailConnectionCard).
-// The same card either way: its heading with a Connected / Not connected badge, then one
-// row. Connected: the sender email with Disconnect, which opens the "Disconnect
-// confirm" modal. Not connected: a line with Connect, which opens the "Sender email
-// connection" SMTP form in a modal.
+// The same card either way: its heading inside it, then one row with the status (a dot and
+// Connected / Not connected) in it. Connected: the sender email, its status under it,
+// with Disconnect, which opens the "Disconnect confirm" modal. Not connected: the
+// status, a line under it, with Connect, which opens the "Sender email connection"
+// SMTP form in a modal.
 export function EmailConnectionCard({
   isConnected,
   isConnecting,
@@ -53,37 +54,37 @@ export function EmailConnectionCard({
     </s-banner>
   ) : null;
 
-  // The company page's look: the title (with its Read more icon and the status as a dot
-  // and a word) above a bordered card.
+  // A bordered card with its title (and its Read more icon) at the top inside it.
   return (
     <section>
-      <div className="cd-section__head">
-        <span className="cd-inline">
-          <span className="cd-side-block__title">
-            <h2 className="cd-section__title">Sender email</h2>
-            <s-button
-              variant="tertiary"
-              icon="info"
-              href={EMAIL_CONNECT_READ_MORE_URL}
-              target="_blank"
-              accessibilityLabel="Read more about the sender email"
-              interestFor={tipId}
-            />
-            <s-tooltip id={tipId}>Read more</s-tooltip>
-          </span>
-          <StatusDot tone={isConnected ? 'success' : 'attention'}>{isConnected ? 'Connected' : 'Not connected'}</StatusDot>
-        </span>
-      </div>
-
       <div className="cd-card">
+        <div className="oth-card-head">
+          <h2 className="cd-section__title">Sender email</h2>
+          <s-button
+            variant="tertiary"
+            icon="info"
+            href={EMAIL_CONNECT_READ_MORE_URL}
+            target="_blank"
+            accessibilityLabel="Read more about the sender email"
+            interestFor={tipId}
+          />
+          <s-tooltip id={tipId}>Read more</s-tooltip>
+        </div>
         <div className="cd-list-row">
           {isConnected ? (
             <div>
               <span className="cd-primary">{connectedEmail}</span>
-              <span className="cd-sub">Connected sender account</span>
+              <span className="cd-sub">
+                <StatusDot tone="success">Connected</StatusDot>
+              </span>
             </div>
           ) : (
-            <span className="cd-muted">Connect an email account to send notifications.</span>
+            <div>
+              <span className="cd-primary">
+                <StatusDot tone="attention">Not connected</StatusDot>
+              </span>
+              <span className="cd-sub">Connect an email account to send notifications.</span>
+            </div>
           )}
           {isConnected ? (
             <s-button onClick={() => setIsDisconnectPopupOpen(true)}>Disconnect</s-button>

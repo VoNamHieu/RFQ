@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AdminFrame } from '../shared/AdminFrame.jsx';
 import { Toast } from '../shared/wc.jsx';
 import { useStore } from './store.jsx';
@@ -31,6 +31,12 @@ import { ManualOrders } from './screens/manualOrders/ManualOrders.jsx';
 import { Discounts } from './screens/discounts/Discounts.jsx';
 import { Others } from './screens/others/Others.jsx';
 import { TERMS_HEADING, OrdersAndRules } from './screens/ContractsAndLimits.jsx';
+import { AgentPanel } from './agent/AgentPanel.jsx';
+import { useSidekick } from './agent/useSidekick.js';
+import { SidekickConfirm } from './agent/SidekickConfirm.jsx';
+import { ReviewScreen } from './agent/ReviewScreen.jsx';
+import { useAgent } from './agent/useAgent.js';
+import { AgentLauncher } from './agent/launcher.js';
 
 const flags = versionFlags();
 
@@ -106,6 +112,31 @@ export function App() {
   const pending = pendingCount(state.db);
   // The editor shows as an in-frame page only when opened from the Pricing screen.
   const editorAsPage = !!state.builder && state.view === 'pricing';
+  // The agent (agent/): inside Shopify admin only. Its Agent button sits above every
+  // screen and opens its panel beside the screen; the conversation stays while the
+  // panel is closed and while moving between screens.
+  const agentOn = EMBEDDED === 'shopify';
+  const agent = useAgent(state, dispatch);
+  const [agentOpen, setAgentOpen] = useState(false);
+  const [agentWide, setAgentWide] = useState(false);
+  // Screens hand the agent a request: its panel opens and the text is sent.
+  const { send: agentSend, busy: agentBusy } = agent;
+  const launcher = useMemo(
+    () =>
+      agentOn
+        ? {
+            busy: agentBusy,
+            ask: (text) => {
+              setAgentOpen(true);
+              agentSend(text);
+            },
+          }
+        : null,
+    [agentOn, agentBusy, agentSend],
+  );
+  // Shopify Sidekick can call the app's tools while the app is open (agent/useSidekick.js).
+  const sidekick = useSidekick(state, dispatch);
+  const screen = editorAsPage ? <PricingEditor asPage /> : <CurrentView />;
 
   const sections = [
     {
@@ -166,7 +197,23 @@ export function App() {
       {/* Opened from the Pricing screen, the editor is an in-frame page that
           replaces the current view; opened from a button on any other screen it
           stays a full-screen overlay on top of that screen. */}
-      {editorAsPage ? <PricingEditor asPage /> : <CurrentView />}
+      {agentOn ? (
+        <div className="ag-shell">
+          <div className="ag-shell__main">
+            <div className="ag-bar">
+              <s-button icon="magic" variant={agentOpen ? 'primary' : 'secondary'} onClick={() => setAgentOpen((v) => !v)}>
+                Agent
+              </s-button>
+            </div>
+            <AgentLauncher.Provider value={launcher}>{screen}</AgentLauncher.Provider>
+          </div>
+          {agentOpen ? <AgentPanel agent={agent} wide={agentWide} onWide={() => setAgentWide((v) => !v)} onClose={() => setAgentOpen(false)} /> : null}
+        </div>
+      ) : (
+        screen
+      )}
+      <SidekickConfirm sidekick={sidekick} />
+      {agentOn ? <ReviewScreen agent={agent} /> : null}
       {!editorAsPage && <PricingEditor />}
       <BuildFromQuotes />
       <PriceBoard />

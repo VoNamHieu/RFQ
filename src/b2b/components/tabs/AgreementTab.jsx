@@ -18,16 +18,17 @@ import {
   fmtDay,
   pendingVersionOf,
   sellerBusyOf,
+  declinedSendOf,
+  pendingDraft,
   overlapLines,
   overlapsHeading,
   PAST_STATUSES,
-  canDeleteAgreement,
   canEndAgreement,
   entryKey,
   nextVersionNumber,
 } from '../../agreements.js';
 import { ContractVersionModal } from '../ContractVersionModal.jsx';
-import { Fact, TermGroup, VersionTimeline, ShowAllLink, SHOWN, EndContractModal, DeleteContractModal } from '../ContractParts.jsx';
+import { Fact, TermGroup, VersionTimeline, ShowAllLink, SHOWN, EndContractModal } from '../ContractParts.jsx';
 import { MenuButton, Modal, wcTone } from '../../../shared/wc.jsx';
 
 const STATUS_TONE = { Active: 'success', Scheduled: 'info', Expired: undefined, Ended: undefined };
@@ -49,7 +50,7 @@ function Line({ main, side, onClick }) {
 // One contract as a collapsible row. Closed: its name, status, where it applies,
 // dates and version. Open: what isn't applied yet, its key facts, terms and version
 // history, with its actions.
-function ContractRow({ ag, company, open, onToggle, onEdit, onEnd, onDelete, onView, onDuplicate, onExtend }) {
+function ContractRow({ ag, company, open, onToggle, onEdit, onEnd, onView, onDuplicate, onExtend }) {
   const { state } = useStore();
   // The renewal reminder, on the contract it's about: from reminderDays before its end
   // date, unless a next contract is set to take over — a badge by its title while it's
@@ -92,19 +93,17 @@ function ContractRow({ ag, company, open, onToggle, onEdit, onEnd, onDelete, onV
         </div>
         {open ? (
           <s-stack direction="inline" gap="small-200">
-            {/* End contract, and for a Scheduled one (nothing is applied yet) Delete
-                contract too, under "…" — not one its buyers must approve: that one isn't
-                ended before it starts (canEndAgreement), and it's cancelled at their request
-                in its editor (Cancel contract) instead of deleted. */}
-            {live && (canEndAgreement(ag) || canDeleteAgreement(ag)) ? (
+            {/* End contract — Cancel contract for a Scheduled one — under "…". A Scheduled
+                one isn't deleted: cancelled, it can be (canDeleteAgreement), from the
+                Contracts list. */}
+            {live && canEndAgreement(ag) ? (
               <MenuButton
                 icon="menu-horizontal"
                 variant="tertiary"
                 accessibilityLabel={`More actions for ${ag.number}`}
                 items={[
                   // One that hasn't started: Cancel contract (one its buyers approved: it asks them).
-                  canEndAgreement(ag) && { content: ag.status === 'Scheduled' ? 'Cancel contract' : 'End contract', destructive: true, onAction: () => onEnd(ag) },
-                  ag.status === 'Scheduled' && canDeleteAgreement(ag) && { content: 'Delete contract', destructive: true, onAction: () => onDelete(ag) },
+                  { content: ag.status === 'Scheduled' ? 'Cancel contract' : 'End contract', destructive: true, onAction: () => onEnd(ag) },
                 ]}
               />
             ) : null}
@@ -154,7 +153,7 @@ function ContractRow({ ag, company, open, onToggle, onEdit, onEnd, onDelete, onV
                   rows={terms.limits.map(({ limit, summary: s }) => ({ key: limit.id, name: limit.name, detail: s }))}
                 />
               </s-stack>
-              {history.length ? <VersionTimeline history={history} onView={(version, h) => onView(ag, h?.unapproved ? entryKey(h) : version)} /> : null}
+              {history.length ? <VersionTimeline ag={ag} history={history} onView={(version, h) => onView(ag, h?.unapproved ? entryKey(h) : version)} /> : null}
             </s-grid>
           </s-query-container>
         </s-stack>
@@ -169,7 +168,6 @@ function ContractRow({ ag, company, open, onToggle, onEdit, onEnd, onDelete, onV
 export function AgreementTab({ company }) {
   const { state, dispatch } = useStore();
   const [ending, setEnding] = useState(null);
-  const [deleting, setDeleting] = useState(null);
   const [viewing, setViewing] = useState(null); // { ag, version }
   const [renewing, setRenewing] = useState(null); // { ag, endDate } while renewing
   const [allPast, setAllPast] = useState(false);
@@ -231,7 +229,14 @@ export function AgreementTab({ company }) {
         .filter((a) => a.status === 'Scheduled')
         .map((a) => ({ old: a, shared: sharedLocations(company, a, renewing.ag) }))
     : [];
-  const renewError = renewing && !(renewing.endDate > renewing.ag.endDate) ? 'Must be after the current end date' : undefined;
+  // An extension its buyers declined isn't sent again as it was (declinedSendOf).
+  const renewError = !renewing
+    ? undefined
+    : !(renewing.endDate > renewing.ag.endDate)
+      ? 'Must be after the current end date'
+      : declinedSendOf(renewing.ag, { ...pendingDraft(renewing.ag), endDate: renewing.endDate }, state.db)
+        ? 'The buyers declined this extension. Choose another end date.'
+        : undefined;
   // One thing at a time: not while its buyers' request, or your request to end it, waits.
   const renewBusy = renewing ? sellerBusyOf(renewing.ag) : null;
   const renewBlocked = !!renewBusy;
@@ -256,7 +261,6 @@ export function AgreementTab({ company }) {
                 onToggle={() => toggle(a.id)}
                 onEdit={edit}
                 onEnd={setEnding}
-                onDelete={setDeleting}
                 onView={view}
                 onDuplicate={duplicate}
                 onExtend={(ag) => setRenewing({ ag, endDate: extendedEndDate(ag) })}
@@ -339,7 +343,6 @@ export function AgreementTab({ company }) {
       )}
 
       {ending && <EndContractModal ag={ending} onClose={() => setEnding(null)} />}
-      {deleting && <DeleteContractModal ag={deleting} onClose={() => setDeleting(null)} />}
     </s-stack>
   );
 }

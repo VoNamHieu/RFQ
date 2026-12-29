@@ -9,7 +9,7 @@ import { CloseIcon, ChevronRightIcon, ChevronDownIcon } from './icons.jsx';
 // under (Contract), the next one scheduled there (Upcoming contract) and one the
 // seller sent for the buyer to approve (Contract proposal) — with their modals: the
 // pricing and limit lists (TermBoxes), Preview prices, Version history, Activities log,
-// Request changes and Request cancellation. Business account's terms outside its
+// What changed, Request changes, Request cancellation and Decline. Business account's terms outside its
 // contract use the same boxes. The data is the B2B app's (b2b/portalContracts.js,
 // data/products.js contractsForSession).
 
@@ -106,13 +106,19 @@ function ContractPart({ title, status, tag = null, flag = null, meta, open = fal
 
 // A card's name line: the contract's name and, at the right of it, Activities log once
 // its buyers answered it (`onLog`) and Version history when it has one (`onHistory`),
-// as links. Without `name` (its title already), the links alone.
-function ContractName({ name, onLog, onHistory = null }) {
-  if (!onLog && !onHistory) return name ? <p className="muted">{name}</p> : null;
+// as links — a new version waiting for them, first, What changed (`onChanges`). Without
+// `name` (its title already), the links alone.
+function ContractName({ name, onLog, onHistory = null, onChanges = null }) {
+  if (!onLog && !onHistory && !onChanges) return name ? <p className="muted">{name}</p> : null;
   return (
     <div className="pc-line">
       {name ? <p className="muted">{name}</p> : <span />}
       <span className="pc-links">
+        {onChanges ? (
+          <a className="link pc-link" onClick={onChanges}>
+            What changed
+          </a>
+        ) : null}
         {onLog ? (
           <a className="link pc-link" onClick={onLog}>
             Activities log
@@ -629,9 +635,12 @@ function VersionPicker({ current, waiting, shown, onChange, running = false }) {
 //     with "Change request awaiting review" beside it until the seller answers; the
 //     version they approved still starts on its date.
 //   Contract proposal (Proposed): the seller sent it for the buyer to approve. They
-//     answer it — Approve, or under Request adjustment Request changes (what should
-//     change) or Request cancellation (why) — for the version they see. Approved, it's
-//     activated straight away: Scheduled when it starts later, Active when it has started.
+//     answer it — Approve, or under Request adjustment Decline: Send me a revised offer
+//     (a request for changes, saying what should change) or I don't want this contract
+//     (a request to cancel it, saying why: the seller cancels it or declines it) — for
+//     the version they see. Approved, it's activated straight away: Scheduled when it
+//     starts later, Active when it has started. Sent again after they asked for a
+//     revised offer, What changed compares it with the offer before.
 //     A new version of a contract they approved (`update`) is approved or declined
 //     (under Request adjustment, Decline only, with a message to the seller if they
 //     want): it closes and they keep the version they approved. While it waits, that
@@ -642,12 +651,13 @@ function NotStartedCard({ contract, session, locationName, proposal = false, onA
   // A new version of it waiting for them (`waiting`): picked in its Version dropdown —
   // shown first — or the version they approved.
   const [shown, setShown] = useState('new');
-  const [modal, setModal] = useState(null); // 'activities' | 'changes' | 'cancel' | 'decline' | 'end-approve' | 'end-decline'
+  const [modal, setModal] = useState(null); // 'activities' | 'version-changes' | 'changes' | 'cancel' | 'decline' | 'end-approve' | 'end-decline'
   const close = () => setModal(null);
   const [menu, setMenu] = useState(false); // Request adjustment's menu
   const [message, setMessage] = useState('');
   const [reason, setReason] = useState(''); // why they want to cancel it
   const [note, setNote] = useState(''); // their message to the seller when they decline a new version
+  const [choice, setChoice] = useState(null); // a proposal declined: 'revise' (a revised offer) or 'end' (they don't want it: the seller cancels it)
   const [why, setWhy] = useState(''); // why they decline cancelling it (the seller asked)
   const response = contract.response;
   // The seller asked to cancel this Upcoming contract (`endAsked`, as an Active one's
@@ -661,10 +671,14 @@ function NotStartedCard({ contract, session, locationName, proposal = false, onA
   // A new version of this Upcoming contract waits for their answer (`newVersion`): they
   // answer that one first — Request adjustment here is disabled (one thing at a time).
   const versionWaits = !proposal && !!contract.approval && !!contract.newVersion && !endAsked;
-  // A new version of a contract they approved (`update`): Approve, or Decline — its
-  // Request adjustment has Decline only.
+  // A proposal — a new contract, or a new version of one they approved (`update`) — is
+  // approved or declined: its Request adjustment has Decline only. A new contract's
+  // Decline asks for a revised offer (a request for changes, with what should change) or
+  // to cancel it (they don't want it, with why: the seller cancels it or declines their
+  // request); a new version's keeps the one they approved.
   const versionCard = proposal && !!contract.update;
-  // Can they ask for changes: a proposal, or an Upcoming contract they approved.
+  // A proposal's request for changes (a revised offer they asked for), or an Upcoming
+  // contract they approved: they can ask for changes.
   const changeable = proposal || (!!contract.approval && !versionWaits && !endAsked);
   // Their request for changes is with the seller: a proposal reads Awaiting review, with
   // no Approve; an Upcoming contract stays Scheduled, the request noted beside it.
@@ -672,16 +686,25 @@ function NotStartedCard({ contract, session, locationName, proposal = false, onA
   // They asked to cancel it: Cancellation requested, and no Approve. Cancelled by the
   // seller, it leaves the B2B Portal.
   const cancelRequested = response?.kind === 'cancel' && !declined;
-  // Not a new version of the contract in force (`update`): that one isn't cancelled from here.
-  const canCancel = (proposal || contract.approval) && !cancelRequested && !contract.update && !versionWaits && !endAsked;
+  // An Upcoming contract they approved (not a proposal: that one's declined).
+  const canCancel = !proposal && !!contract.approval && !cancelRequested && !versionWaits && !endAsked;
   // While they asked to cancel it, no other request; while a request for changes waits,
   // more requests for changes but not one to cancel it — until the seller answers
   // (declines or rejects it, or sends it again).
-  const canAskChanges = changeable && !cancelRequested && !versionCard;
+  const canAskChanges = !proposal && changeable && !cancelRequested;
   const canAskCancel = canCancel && !awaiting;
-  // Answering a proposal: Approve — or, a new version of one they approved, Decline it.
-  const answerable = proposal && response?.kind !== 'approve' && !awaiting && !cancelRequested;
-  const canDecline = answerable && versionCard;
+  // Answering a proposal: Approve, or Decline it (not once declined: it closes).
+  const answerable = proposal && response?.kind !== 'approve' && response?.kind !== 'decline' && !awaiting && !cancelRequested;
+  const canDecline = answerable;
+  // A new contract declined: for a revised offer (a request for changes, saying what
+  // should change), or not wanted (a request to cancel it, saying why).
+  const declineProposal = () => {
+    answerContract(session, contract, choice === 'revise' ? 'changes' : 'cancel', note.trim());
+    setNote('');
+    setChoice(null);
+    close();
+    onAnswered();
+  };
   const send = (kind) => {
     answerContract(session, contract, kind, kind === 'changes' ? message.trim() : kind === 'cancel' ? reason.trim() : kind === 'decline' ? note.trim() : '');
     setMessage('');
@@ -718,7 +741,11 @@ function NotStartedCard({ contract, session, locationName, proposal = false, onA
     <>
       {/* The seller declined their request: a box with their reply, on top, which they can close. */}
       {contract.sellerMessage?.kind?.startsWith('declined') ? <DeclinedBanner number={contract.number} m={contract.sellerMessage} /> : null}
-      <ContractName name={contract.name} onLog={contract.activities?.length ? () => setModal('activities') : null} />
+      <ContractName
+        name={contract.name}
+        onLog={contract.activities?.length ? () => setModal('activities') : null}
+        onChanges={contract.changed ? () => setModal('version-changes') : null}
+      />
       <Facts contract={contract} />
       <TermBoxes terms={contract} number={contract.number} />
       {!proposal && awaiting ? <p className="muted">{`The version you approved still starts on ${contract.start || 'its start date'}.`}</p> : null}
@@ -760,7 +787,7 @@ function NotStartedCard({ contract, session, locationName, proposal = false, onA
             </button>
           </>
         ) : null}
-        {/* Request changes and Request cancellation in one menu — a new version's Decline. */}
+        {/* Request changes and Request cancellation in one menu — a proposal's Decline. */}
         {canAskChanges || canAskCancel || canDecline ? (
           <span className="pc-menu-wrap">
             <button className="acct-btn" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}>
@@ -802,9 +829,69 @@ function NotStartedCard({ contract, session, locationName, proposal = false, onA
       </div>
 
       {modal === 'activities' ? <ActivityLog number={contract.number} activities={contract.activities} onClose={close} /> : null}
+      {/* A new version: what it changes against the version they approved. A contract
+          proposal sent again (a revised offer): against the offer before it. */}
+      {modal === 'version-changes' ? (
+        <Modal
+          large
+          title={versionCard ? `What changed in version ${contract.version} · ${contract.number}` : `What changed · ${contract.number}`}
+          onClose={close}
+          footer={
+            <button className="acct-btn" onClick={close}>
+              Close
+            </button>
+          }
+        >
+          <div className="pc-stack pc-stack--gap">
+            <p className="muted">
+              {versionCard ? `Compared with version ${contract.inForce || contract.version - 1}, the one you approved.` : `Compared with the offer sent on ${contract.changedSince}.`}
+            </p>
+            <VersionChanged changed={contract.changed} />
+          </div>
+        </Modal>
+      ) : null}
       {modal === 'changes' ? <RequestChangesModal number={contract.number} message={message} setMessage={setMessage} onClose={close} onSend={() => send('changes')} /> : null}
       {modal === 'cancel' ? <RequestCancellationModal number={contract.number} reason={reason} setReason={setReason} onClose={close} onSend={() => send('cancel')} /> : null}
-      {modal === 'decline' ? (
+      {modal === 'decline' && !versionCard ? (
+        <Modal
+          title={`Decline ${contract.number}?`}
+          onClose={close}
+          footer={
+            <>
+              <button className="acct-btn" onClick={close}>
+                Cancel
+              </button>
+              <button className="button button--b2b button--sm" disabled={!choice || !note.trim()} onClick={declineProposal}>
+                Decline
+              </button>
+            </>
+          }
+        >
+          <div className="pc-stack pc-stack--gap" role="radiogroup" aria-label="Why you decline it">
+            <label className="apply-check">
+              <input type="radio" name={`decline-${contract.number}`} checked={choice === 'revise'} onChange={() => setChoice('revise')} />
+              <span>
+                <strong>Send me a revised offer</strong>
+                <br />
+                <span className="muted">The seller can update it and send it again.</span>
+              </span>
+            </label>
+            <label className="apply-check">
+              <input type="radio" name={`decline-${contract.number}`} checked={choice === 'end'} onChange={() => setChoice('end')} />
+              <span>
+                <strong>I don’t want this contract</strong>
+                <br />
+                <span className="muted">The seller cancels it once they agree.</span>
+              </span>
+            </label>
+            <div className="form-row">
+              <label className="field-label">{choice === 'end' ? 'Why don’t you want it?' : 'What should the seller change?'}</label>
+              <textarea className="textarea" rows="3" value={note} onChange={(e) => setNote(e.target.value)} />
+            </div>
+          </div>
+        </Modal>
+      ) : null}
+      {modal === 'decline' && versionCard ? (
         <Modal
           title={`Decline version ${contract.version} · ${contract.number}?`}
           onClose={close}
@@ -951,7 +1038,7 @@ function SellerMessage({ number, at, message, onClose }) {
 }
 
 // Request changes: what should change, sent as their answer to the version they see
-// (the Contract card, or a proposal's Request adjustment).
+// (the Contract card, or an Upcoming contract's Request adjustment).
 function RequestChangesModal({ number, message, setMessage, onClose, onSend }) {
   return (
     <Modal
@@ -976,8 +1063,8 @@ function RequestChangesModal({ number, message, setMessage, onClose, onSend }) {
   );
 }
 
-// Request cancellation: why they want to cancel it (a proposal, an Upcoming contract or
-// the Contract).
+// Request cancellation: why they want to cancel it (an Upcoming contract or the
+// Contract; a proposal's is Decline · I don't want this contract).
 function RequestCancellationModal({ number, reason, setReason, onClose, onSend }) {
   return (
     <Modal
@@ -1013,6 +1100,7 @@ export function ProposalCard({ contract, session, locationName, onAnswered, open
 // ── Activities log ────────────────────────────────────────────────────────────
 // What each answer reads as in the log.
 // `updated`: the seller changed it before activating it (agreements.js logProposalUpdate).
+// `version-withdrawn`: the seller withdrew a new version before they answered it.
 // The seller's request to end it, and their answer to it.
 const ACTIVITY_TITLE = {
   approve: 'Approved',
@@ -1020,6 +1108,7 @@ const ACTIVITY_TITLE = {
   cancel: 'Cancellation requested',
   updated: 'Updated by seller',
   decline: 'Declined',
+  'version-withdrawn': 'Withdrawn by seller',
   'end-request': 'End requested by seller',
   'end-approve': 'Ending approved',
   'end-decline': 'Ending declined',

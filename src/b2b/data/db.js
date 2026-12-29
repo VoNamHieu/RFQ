@@ -2,6 +2,9 @@
 // Do NOT apply normalize/migrate transforms here — the store applies those.
 import { versionFlags } from '../../shared/versions.js';
 import { demoCase } from '../../shared/persistence.js';
+import { TODAY } from '../pricing.js';
+import { locationCase } from './locationCase.js';
+import { proposalCase } from './proposalCase.js';
 
 const defaults = { b2bPolicyId: null, wholesalePolicyId: null };
 
@@ -679,6 +682,25 @@ if (demoCase() === 'statuses') {
   agreements.splice(0, agreements.length, ...agreements.filter((a) => a.number === 'CT-306'));
   companies.push(cases.company);
   agreements.push(...cases.agreements);
+}
+// Prototype-only UI simulation: ?case=locations (the B2B app opened on it) adds
+// Mekong Building Supply with CT-1001, one contract made for its three locations, each
+// keeping its own snapshot (data/locationCase.js).
+if (CONTRACTS && demoCase() === 'locations') {
+  const sim = locationCase({ today: TODAY });
+  companies.push(sim.company);
+  policies.push(...sim.policies);
+  limits.push(...sim.limits);
+  agreements.push(...sim.agreements);
+}
+// Prototype-only UI design: ?case=proposals (the B2B app opened on it) adds Delta
+// Hardware Co. with CT-1100, its Version history showing every send to the buyers
+// (data/proposalCase.js).
+if (CONTRACTS && demoCase() === 'proposals') {
+  const sim = proposalCase({ today: TODAY });
+  companies.push(sim.company);
+  policies.push(...sim.policies);
+  agreements.push(...sim.agreements);
 }
 function statusCases() {
   const T = () => ({ base: [], quantity: [], limits: [] });

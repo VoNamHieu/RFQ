@@ -49,13 +49,14 @@ const PRICING_TYPES = [
 ];
 
 // Full-page "Select pricing type" step: pick a type card. Opened from the list's
-// "Create pricing" action (then the editor), and from a company or location page's
-// Add pricing ⊕ (then the pricing of that type to add); the back action returns.
+// "Create pricing" action (then the editor), in place of the list while there's no
+// pricing yet, and from a company or location page's Add pricing ⊕ (then the pricing
+// of that type to add); the back action returns (none without `onBack`).
 export function PricingTypeChooser({ onBack, onPick, backLabel = 'Pricing settings', actionLabel = 'Create pricing' }) {
   // The company page's look: back on top, the title, then the two types as cards.
   return (
     <div className="cd-page">
-      <CdPageHead title="Select pricing type" back={{ label: backLabel, onAction: onBack }} />
+      <CdPageHead title="Select pricing type" back={onBack ? { label: backLabel, onAction: onBack } : null} />
       <div className="cd-card-grid">
         {PRICING_TYPES.map((t) => (
           <div key={t.kind} className="cd-card">
@@ -105,10 +106,15 @@ export function PricingLibrary() {
   useEffect(() => { setPage(0); }, [audience, search, kind, statusFilter, companyFilter, locationFilter, sort]);
 
   // "Create pricing" opens the type chooser first; picking a card opens the editor.
-  if (chooserOpen) {
+  // With no pricing yet (a contract's own doesn't count) the page is the chooser: its
+  // back only returns to the company or location page it was opened from.
+  const hasPricing = state.db.policies.some((p) => !isContractTerm(p));
+  if (chooserOpen || !hasPricing) {
+    const pageBack = backActionFor(state, dispatch, 'pricing');
     return (
       <PricingTypeChooser
-        onBack={() => setChooserOpen(false)}
+        onBack={hasPricing ? () => setChooserOpen(false) : pageBack?.onAction}
+        backLabel={hasPricing ? undefined : state.backTo?.label || 'Back'}
         onPick={(kind, editorMode) => {
           setChooserOpen(false);
           dispatch({ type: 'OPEN_EDITOR', policy: null, kind, context: { mode: editorMode } });
